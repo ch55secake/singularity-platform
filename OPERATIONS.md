@@ -258,9 +258,10 @@ Live matches come from two places:
   seconds and, for a match that started in the last 40 minutes, reads the
   players from the match's live broadcast with the community API's
   `/v1/matches/demo/live/query`. The broadcast usually appears a few minutes
-  into the match. That endpoint allows 6 lookups per hour per IP, so a match is
-  looked up once; if it fails the bot tries the watch-tab feed and then gives
-  up on that match.
+  into the match. The bot spaces broadcast queries at least 10 minutes apart
+  per process, honors the API's `Retry-After` response, and keeps a failed
+  "Match found" post pending for another attempt while the match is still live.
+  If the lookup fails, it also tries the watch-tab feed.
 - **The watch-tab feed.** The community API's active-match feed mirrors the
   in-game watch tab, which only lists about the top 200 matches being played.
 

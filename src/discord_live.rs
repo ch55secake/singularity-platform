@@ -14,10 +14,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     env,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-use reqwest::Client as HttpClient;
+use reqwest::{Client as HttpClient, StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, de::DeserializeOwned};
 use serenity::all::{CreateEmbed, CreateEmbedFooter};
 
@@ -32,6 +32,8 @@ const DEFAULT_LIVE_POLL_SECONDS: u64 = 120;
 const RECENT_MATCHES: usize = 20;
 const LOOKUP_CONCURRENCY: usize = 6;
 const NAMES_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// The live broadcast endpoint allows six lookups per hour per IP.
+pub(crate) const BROADCAST_LOOKUP_INTERVAL: Duration = Duration::from_secs(10 * 60 + 1);
 pub(crate) const TEAM_NAMES: [&str; 2] = ["Hidden King", "Archmother"];
 /// Recent games per player searched for shared matches.
 const STACK_WINDOW: usize = 30;
@@ -77,7 +79,7 @@ struct BroadcastRow {
 }
 
 #[derive(Debug, Deserialize)]
-struct BroadcastError {
+struct BroadcastErrorBody {
     #[serde(default)]
     error: Option<String>,
 }
@@ -221,7 +223,55 @@ pub(crate) struct LiveScout {
     base_url: Arc<str>,
     pub(crate) poll_interval: Duration,
     names: Mutex<Option<(Instant, Arc<Names>)>>,
+    broadcast_next_allowed: Mutex<Option<Instant>>,
 }
+
+#[derive(Debug)]
+pub(crate) struct BroadcastLookupError {
+    message: String,
+    retryable: bool,
+    retry_after: Option<Duration>,
+}
+
+impl BroadcastLookupError {
+    fn request(error: reqwest::Error, retry_after: Option<Duration>) -> Self {
+        let retryable = error.is_timeout()
+            || error.is_connect()
+            || error.is_body()
+            || error
+                .status()
+                .is_some_and(|status| status.is_server_error() || retryable_status(status));
+        Self {
+            message: error.to_string(),
+            retryable,
+            retry_after,
+        }
+    }
+
+    fn retryable(message: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+            retry_after,
+        }
+    }
+
+    pub(crate) fn retryable_error(&self) -> bool {
+        self.retryable
+    }
+
+    pub(crate) fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+}
+
+impl std::fmt::Display for BroadcastLookupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BroadcastLookupError {}
 
 impl LiveScout {
     /// Reads SINGULARITY_DISCORD_LIVE_MATCHES (default on),
@@ -252,6 +302,7 @@ impl LiveScout {
             base_url: base_url.trim_end_matches('/').into(),
             poll_interval: Duration::from_secs(poll_seconds),
             names: Mutex::new(None),
+            broadcast_next_allowed: Mutex::new(None),
         }))
     }
 
@@ -270,7 +321,8 @@ impl LiveScout {
         &self,
         match_id: u64,
         start_time: Option<u64>,
-    ) -> LiveResult<ActiveMatch> {
+    ) -> Result<ActiveMatch, BroadcastLookupError> {
+        self.wait_for_broadcast_slot().await;
         let mut response = self
             .http
             .get(format!("{}/v1/matches/demo/live/query", self.base_url))
@@ -280,21 +332,42 @@ impl LiveScout {
             ])
             .timeout(BROADCAST_TIMEOUT)
             .send()
-            .await?
-            .error_for_status()?;
+            .await
+            .map_err(|error| BroadcastLookupError::request(error, None))?;
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| parse_retry_after(value.to_str().ok()?));
+        let status = response.status();
+        if !status.is_success() {
+            let error = BroadcastLookupError {
+                message: format!("live broadcast query returned HTTP {status}"),
+                retryable: status.is_server_error() || retryable_status(status),
+                retry_after,
+            };
+            self.defer_broadcast_lookup(error.retry_after()).await;
+            return Err(error);
+        }
         let mut parser = SseParser::default();
         let mut snapshot = Snapshot::default();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| BroadcastLookupError::request(error, None))?
+        {
             for (event, data) in parser.push(&chunk) {
                 match event.as_deref() {
                     Some("error") => {
-                        let message = serde_json::from_str::<BroadcastError>(&data)
+                        let message = serde_json::from_str::<BroadcastErrorBody>(&data)
                             .ok()
-                            .and_then(|error| error.error)
-                            .unwrap_or(data);
-                        return Err(message.into());
+                            .and_then(|error| error.error);
+                        let message = message.unwrap_or(data);
+                        self.defer_broadcast_lookup(None).await;
+                        return Err(BroadcastLookupError::retryable(message, None));
                     }
-                    Some("end") => return finish(snapshot, match_id, start_time),
+                    Some("end") => {
+                        return finish(snapshot, match_id, start_time);
+                    }
                     Some(_) => {}
                     None => {
                         if let Ok(row) = serde_json::from_str::<BroadcastRow>(&data)
@@ -307,6 +380,37 @@ impl LiveScout {
             }
         }
         finish(snapshot, match_id, start_time)
+    }
+
+    async fn wait_for_broadcast_slot(&self) {
+        loop {
+            let wait = {
+                let mut next_allowed = self.broadcast_next_allowed.lock().await;
+                let now = Instant::now();
+                match *next_allowed {
+                    Some(next_allowed) if next_allowed > now => {
+                        Some(next_allowed.duration_since(now))
+                    }
+                    _ => {
+                        *next_allowed = Some(now + BROADCAST_LOOKUP_INTERVAL);
+                        None
+                    }
+                }
+            };
+            let Some(wait) = wait else {
+                return;
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn defer_broadcast_lookup(&self, retry_after: Option<Duration>) {
+        let Some(retry_after) = retry_after else {
+            return;
+        };
+        let mut next_allowed = self.broadcast_next_allowed.lock().await;
+        let retry_at = Instant::now() + retry_after.max(BROADCAST_LOOKUP_INTERVAL);
+        *next_allowed = Some(next_allowed.map_or(retry_at, |current| current.max(retry_at)));
     }
 
     async fn names(&self) -> Arc<Names> {
@@ -479,11 +583,30 @@ impl LiveScout {
 
 type LiveResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn finish(snapshot: Snapshot, match_id: u64, start_time: Option<u64>) -> LiveResult<ActiveMatch> {
+fn finish(
+    snapshot: Snapshot,
+    match_id: u64,
+    start_time: Option<u64>,
+) -> Result<ActiveMatch, BroadcastLookupError> {
     if snapshot.players.is_empty() {
-        return Err("the live broadcast ended before any players were seen".into());
+        return Err(BroadcastLookupError::retryable(
+            "the live broadcast ended before any players were seen",
+            None,
+        ));
     }
     Ok(snapshot.into_match(match_id, start_time))
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    if let Ok(seconds) = value.trim().parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = httpdate::parse_http_date(value).ok()?;
+    retry_at.duration_since(SystemTime::now()).ok()
+}
+
+fn retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT
 }
 
 /// Splits a Server-Sent Events stream into (event name, data) pairs.
@@ -850,6 +973,25 @@ mod tests {
                 (Some("end".into()), "{}".into()),
             ]
         );
+    }
+
+    #[test]
+    fn retry_after_accepts_delay_seconds_and_http_dates() {
+        assert_eq!(parse_retry_after("120"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after("invalid"), None);
+
+        let retry_at = SystemTime::now() + Duration::from_secs(600);
+        let header = httpdate::fmt_http_date(retry_at);
+        let delay = parse_retry_after(&header).expect("HTTP date parses");
+        assert!(delay >= Duration::from_secs(598));
+        assert!(delay <= Duration::from_secs(600));
+    }
+
+    #[test]
+    fn rate_limits_and_request_timeouts_are_retryable() {
+        assert!(retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(!retryable_status(StatusCode::BAD_REQUEST));
     }
 
     #[test]
