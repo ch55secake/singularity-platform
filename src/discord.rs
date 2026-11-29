@@ -31,7 +31,7 @@ use tokio::{
 use tracing::{info, warn};
 
 use crate::discord_format::{TEAM_COLOURS, safe_embed_text};
-use crate::discord_live::{LiveScout, TEAM_NAMES, live_heading};
+use crate::discord_live::{BROADCAST_LOOKUP_INTERVAL, LiveScout, TEAM_NAMES, live_heading};
 use crate::live::CANCELLED_WITHIN_SECONDS;
 
 const DEFAULT_API_URL: &str = "http://127.0.0.1:8080/api";
@@ -46,8 +46,9 @@ const STEAM64_BASE: u64 = 76561197960265728;
 const LIVE_POSTED_LIMIT: usize = 200;
 // How often the bot checks for matches that collectors reported starting.
 const REPORTED_POLL_INTERVAL: Duration = Duration::from_secs(20);
-// Waits before retrying a live broadcast lookup that hit a server error.
-const BROADCAST_RETRY_WAITS: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(120)];
+// Keep failed lobby lookups pending, but stay within the broadcast API's
+// six-lookups-per-hour limit even when it does not return Retry-After.
+const BROADCAST_RETRY_DELAY: Duration = BROADCAST_LOOKUP_INTERVAL;
 // A reported match older than this is not posted as live any more.
 const REPORTED_MAX_AGE_SECONDS: u64 = 40 * 60;
 // Matches reported this recently get an after-match post.
@@ -182,6 +183,9 @@ struct StateFile {
     /// Live posts still saying "match found", finished after a restart.
     #[serde(default)]
     live_unfilled: BTreeSet<u64>,
+    /// Next attempt for each unfinished live post, as a Unix timestamp.
+    #[serde(default)]
+    live_retry_after: BTreeMap<u64, u64>,
 }
 
 struct State {
@@ -207,6 +211,11 @@ enum Reply {
     Text(String),
     Embed(Box<CreateEmbed>),
     Post(Post),
+}
+
+enum ReportedPostResult {
+    Complete,
+    Retry(Duration),
 }
 
 /// Message text plus embeds.
@@ -928,6 +937,8 @@ impl Service {
             }
             let mut state = self.state.lock().await;
             state.file.live_messages.remove(&report.match_id);
+            state.file.live_unfilled.remove(&report.match_id);
+            state.file.live_retry_after.remove(&report.match_id);
             if let Err(error) = state.save().await {
                 warn!(%error, "Could not save the bot state");
             }
@@ -942,7 +953,7 @@ impl Service {
         let now = now_seconds();
         let reported = self
             .api
-            .list_live(now.saturating_sub(REPORTED_MAX_AGE_SECONDS))
+            .list_live(now.saturating_sub(TRACKED_WINDOW_SECONDS))
             .await?;
         self.delete_cancelled_posts(&reported).await;
         for report in reported {
@@ -951,7 +962,7 @@ impl Service {
             };
             let fresh = report.ended_at.is_none()
                 && now.saturating_sub(started_at) < REPORTED_MAX_AGE_SECONDS;
-            let (posted, unfilled) = {
+            let (posted, unfilled, retry_after) = {
                 let state = self.state.lock().await;
                 let unfilled = state
                     .file
@@ -959,9 +970,21 @@ impl Service {
                     .contains(&report.match_id)
                     .then(|| state.file.live_messages.get(&report.match_id).copied())
                     .flatten();
-                (state.file.live_posted.contains(&report.match_id), unfilled)
+                (
+                    state.file.live_posted.contains(&report.match_id),
+                    unfilled,
+                    state.file.live_retry_after.get(&report.match_id).copied(),
+                )
             };
-            if !fresh || (posted && unfilled.is_none()) {
+            if !fresh {
+                if let Some(message_id) = unfilled
+                    && let Err(error) = self.finish_expired_live_post(&report, message_id).await
+                {
+                    warn!(match_id = report.match_id, %error, "Expired live post could not be finalized");
+                }
+                continue;
+            }
+            if (posted && unfilled.is_none()) || retry_after.is_some_and(|at| at > now) {
                 continue;
             }
             if !self.live_in_flight.lock().await.insert(report.match_id) {
@@ -970,8 +993,21 @@ impl Service {
             let service = Arc::clone(self);
             tokio::spawn(async move {
                 let match_id = report.match_id;
-                if let Err(error) = service.post_reported(report, unfilled).await {
-                    warn!(match_id, %error, "Reported live match could not be posted");
+                let result = service
+                    .post_reported(report, unfilled)
+                    .await
+                    .map_err(|error| error.to_string());
+                match result {
+                    Ok(ReportedPostResult::Complete) => {}
+                    Ok(ReportedPostResult::Retry(delay)) => {
+                        service.schedule_live_retry(match_id, delay).await;
+                    }
+                    Err(message) => {
+                        warn!(match_id, error = %message, "Reported live match could not be posted");
+                        service
+                            .schedule_live_retry(match_id, BROADCAST_RETRY_DELAY)
+                            .await;
+                    }
                 }
                 service.live_in_flight.lock().await.remove(&match_id);
             });
@@ -988,12 +1024,12 @@ impl Service {
         &self,
         report: ApiLiveMatch,
         existing: Option<u64>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<ReportedPostResult, Box<dyn std::error::Error>> {
         let Some(live) = self.live.as_ref() else {
-            return Ok(());
+            return Ok(ReportedPostResult::Complete);
         };
         let Some(http) = self.http.lock().await.clone() else {
-            return Ok(());
+            return Ok(ReportedPostResult::Complete);
         };
         let linked = Self::linked_accounts(&*self.state.lock().await);
         let message_id = if let Some(message_id) = existing {
@@ -1022,42 +1058,39 @@ impl Service {
                 .live_messages
                 .insert(report.match_id, message.id.get());
             while state.file.live_messages.len() > LIVE_POSTED_LIMIT {
-                state.file.live_messages.pop_first();
+                if let Some((old_match_id, _)) = state.file.live_messages.pop_first() {
+                    state.file.live_unfilled.remove(&old_match_id);
+                    state.file.live_retry_after.remove(&old_match_id);
+                }
             }
             state.file.live_unfilled.insert(report.match_id);
+            state.file.live_retry_after.remove(&report.match_id);
             state.save().await?;
             info!(match_id = report.match_id, "Posted match found");
             message.id
         };
 
-        let mut lookup = live
+        let lookup = live
             .broadcast_players(report.match_id, report.started_at)
             .await;
-        // Server errors and timeouts are usually brief; each try uses one of the
-        // 6 lookups per hour, so try at most three times.
-        for wait in BROADCAST_RETRY_WAITS {
-            match &lookup {
-                Err(error) if is_transient(error.as_ref()) => {
-                    warn!(match_id = report.match_id, %error, retry_in_seconds = wait.as_secs(), "Live broadcast lookup failed; retrying");
-                    tokio::time::sleep(wait).await;
-                    lookup = live
-                        .broadcast_players(report.match_id, report.started_at)
-                        .await;
-                }
-                _ => break,
-            }
-        }
         let active = match lookup {
             Ok(active) => Some(active),
             Err(error) => {
                 warn!(match_id = report.match_id, %error, "Live broadcast lookup failed; trying the watch-tab feed");
-                live.active_matches(&report.account_ids)
+                let active = live
+                    .active_matches(&report.account_ids)
                     .await
                     .ok()
                     .and_then(|feed| {
                         feed.into_iter()
                             .find(|active| active.match_id == report.match_id)
-                    })
+                    });
+                if active.is_none() && error.retryable_error() {
+                    return Ok(ReportedPostResult::Retry(broadcast_retry_delay(
+                        error.retry_after(),
+                    )));
+                }
+                active
             }
         };
         let edit = match active {
@@ -1084,8 +1117,50 @@ impl Service {
             .await?;
         let mut state = self.state.lock().await;
         state.file.live_unfilled.remove(&report.match_id);
+        state.file.live_retry_after.remove(&report.match_id);
         state.save().await?;
         info!(match_id = report.match_id, "Posted reported live match");
+        Ok(ReportedPostResult::Complete)
+    }
+
+    async fn schedule_live_retry(&self, match_id: u64, delay: Duration) {
+        let retry_at = now_seconds().saturating_add(delay.as_secs());
+        let mut state = self.state.lock().await;
+        state.file.live_retry_after.insert(match_id, retry_at);
+        if let Err(error) = state.save().await {
+            warn!(match_id, %error, "Could not save the live scout retry time");
+        }
+        info!(
+            match_id,
+            retry_in_seconds = delay.as_secs(),
+            "Live lobby lookup will be retried"
+        );
+    }
+
+    async fn finish_expired_live_post(
+        &self,
+        report: &ApiLiveMatch,
+        message_id: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(http) = self.http.lock().await.clone() else {
+            return Ok(());
+        };
+        let linked = Self::linked_accounts(&*self.state.lock().await);
+        self.config
+            .channel_id
+            .edit_message(
+                &http,
+                MessageId::new(message_id),
+                EditMessage::new().content(format!(
+                    "{}\nCouldn't read the lobby for this match.",
+                    match_found_text(report, &linked)
+                )),
+            )
+            .await?;
+        let mut state = self.state.lock().await;
+        state.file.live_unfilled.remove(&report.match_id);
+        state.file.live_retry_after.remove(&report.match_id);
+        state.save().await?;
         Ok(())
     }
 
@@ -1201,17 +1276,9 @@ fn cancelled(report: &ApiLiveMatch) -> bool {
     }
 }
 
-/// Server errors, timeouts and dropped connections are worth retrying; a
-/// rejected query or an error event from the stream is not.
-fn is_transient(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-        error.is_timeout()
-            || error.is_connect()
-            || error.is_body()
-            || error
-                .status()
-                .is_some_and(|status| status.is_server_error())
-    })
+/// Honor the API cooldown while keeping the process below six lookups per hour.
+fn broadcast_retry_delay(retry_after: Option<Duration>) -> Duration {
+    retry_after.unwrap_or_default().max(BROADCAST_RETRY_DELAY)
 }
 
 /// Linked players who reported the match, without adding presentation text.
@@ -1561,6 +1628,7 @@ fn empty_state() -> StateFile {
         live_friends: BTreeMap::new(),
         live_messages: BTreeMap::new(),
         live_unfilled: BTreeSet::new(),
+        live_retry_after: BTreeMap::new(),
     }
 }
 
@@ -1695,9 +1763,28 @@ mod tests {
     }
 
     #[test]
-    fn only_request_failures_are_retried() {
-        let rejected: Box<dyn std::error::Error + Send + Sync> = "Invalid query".into();
-        assert!(!is_transient(rejected.as_ref()));
+    fn broadcast_retry_delay_honours_retry_after_and_rate_limit() {
+        assert_eq!(
+            broadcast_retry_delay(Some(Duration::from_secs(120))),
+            BROADCAST_RETRY_DELAY
+        );
+        assert_eq!(
+            broadcast_retry_delay(Some(Duration::from_secs(900))),
+            Duration::from_secs(900)
+        );
+    }
+
+    #[test]
+    fn old_bot_state_defaults_live_retry_times() {
+        let state: StateFile = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "initialized": true,
+            "last_start_time": 0,
+            "last_match_id": 0
+        }))
+        .expect("older bot state remains readable");
+
+        assert!(state.live_retry_after.is_empty());
     }
 
     #[test]
