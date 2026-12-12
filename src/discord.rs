@@ -39,6 +39,7 @@ use crate::read_api::records::BySlot;
 
 mod health;
 mod panels;
+mod performance;
 mod recaps;
 mod tracking;
 
@@ -871,7 +872,8 @@ impl EventHandler for Handler {
             return;
         };
         let tracking = tracking::is_command(&command.data.name);
-        let deferred = if tracking {
+        let performance = performance::is_command(&command.data.name);
+        let deferred = if tracking || performance {
             command.defer_ephemeral(&context.http).await
         } else {
             command.defer(&context.http).await
@@ -880,7 +882,9 @@ impl EventHandler for Handler {
             warn!(%error, "Discord interaction could not be deferred");
             return;
         }
-        let result = if tracking {
+        let result = if performance {
+            performance::handle(&self.service, &command).await
+        } else if tracking {
             tracking::handle(&self.service, &command).await
         } else {
             self.service.handle_command(&command).await
@@ -1993,6 +1997,7 @@ fn command_definitions() -> Vec<CreateCommand> {
             ),
     ];
     commands.extend(tracking::commands());
+    commands.extend(performance::commands());
     commands
 }
 

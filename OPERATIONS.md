@@ -276,6 +276,12 @@ bot sends a new recap. Editing a message does not send a new notification.
 
 ### Collector match reports
 
+`/compare first:Oscar second:Max` compares recorded games privately. Filter
+by `hero` and then `last` (1–100) per player. `/duo` counts shared victories,
+shared lane match results, hero pairs with two or more games and win streaks.
+Opposing games count neither as playing together nor playing apart. Both
+commands accept a configured member name, linked Discord name or Steam ID.
+
 Discord posts a session recap after two hours without another group game.
 The sessions API uses the same gap from the previous game’s end. Recaps
 count games with an unambiguous group result, sum time played without breaks,

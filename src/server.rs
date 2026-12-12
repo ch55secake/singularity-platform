@@ -24,6 +24,7 @@ pub(super) fn router(state: AppState) -> Router {
         // carries Steam account IDs for the Discord bot.
         .route("/live", get(live::list))
         .route("/live/status", get(live::status))
+        .route("/live/history", post(read_api::players::history))
         .route("/live/encounters", post(read_api::encounters::lookup))
         .route("/live/{id}/refresh", post(live::refresh))
         .route("/live/{id}/records", get(read_api::records::lookup))

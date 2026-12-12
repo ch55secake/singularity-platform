@@ -1,0 +1,309 @@
+use super::{
+    ApiError, CommandInteraction, CommandOptionType, CreateCommand, CreateCommandOption,
+    CreateEmbed, Reply, Service, integer_option, parse_account_id, safe_embed_text, string_option,
+};
+use crate::read_api::players::{Game, History};
+use std::collections::{BTreeMap, HashMap};
+
+pub(super) fn is_command(name: &str) -> bool {
+    matches!(name, "compare" | "duo")
+}
+
+pub(super) fn commands() -> Vec<CreateCommand> {
+    let pair = |name, description| {
+        let mut command = CreateCommand::new(name).description(description);
+        for key in ["first", "second"] {
+            command = command.add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    key,
+                    "Member name, linked Discord name or Steam ID",
+                )
+                .required(true)
+                .max_length(100),
+            );
+        }
+        command
+    };
+    vec![
+        pair("compare", "Compare two players side by side")
+            .add_option(CreateCommandOption::new(
+                CommandOptionType::String,
+                "hero",
+                "Only games on this hero",
+            ))
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Integer,
+                    "last",
+                    "Latest matching games per player",
+                )
+                .min_int_value(1)
+                .max_int_value(100),
+            ),
+        pair(
+            "duo",
+            "Compare playing together and apart, lanes and hero pairs",
+        ),
+    ]
+}
+
+async fn history(service: &Service, input: &str) -> Result<History, ApiError> {
+    let input = input.trim();
+    let linked = {
+        let state = service.state.lock().await;
+        state
+            .file
+            .links
+            .values()
+            .find(|link| link.discord_name.eq_ignore_ascii_case(input))
+            .cloned()
+    };
+    let key = parse_account_id(input)
+        .or_else(|| linked.as_ref().map(|l| l.account_id))
+        .map_or_else(|| input.to_owned(), |id| id.to_string());
+    let api = &service.api;
+    let mut data: History = api
+        .request(
+            api.http
+                .post(format!("{}/live/history", api.root()))
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&key).expect("string serializes")),
+        )
+        .await?;
+    if let Some(link) = linked {
+        data.name = link.discord_name;
+    }
+    data.name = safe_embed_text(&data.name, 40);
+    Ok(data)
+}
+
+pub(super) async fn handle(
+    service: &Service,
+    command: &CommandInteraction,
+) -> Result<Reply, ApiError> {
+    if command.channel_id != service.config.channel_id {
+        return Err(ApiError(format!(
+            "Use this command in <#{}>.",
+            service.config.channel_id
+        )));
+    }
+    let opts = command.data.options();
+    let first = string_option(&opts, "first").unwrap_or_default();
+    let second = string_option(&opts, "second").unwrap_or_default();
+    let (mut a, mut b) = tokio::try_join!(history(service, &first), history(service, &second))?;
+    if a.account == b.account {
+        return Err(ApiError("Choose two different players.".into()));
+    }
+    let embed = if command.data.name == "duo" {
+        duo(&a, &b)
+    } else {
+        let hero = string_option(&opts, "hero");
+        for player in [&mut a, &mut b] {
+            if let Some(hero) = &hero {
+                player
+                    .games
+                    .retain(|g| g.hero.eq_ignore_ascii_case(hero.trim()));
+            }
+            if let Some(n) = integer_option(&opts, "last") {
+                player.games.truncate(n as usize);
+            }
+        }
+        let title = hero.map_or_else(
+            || "Player comparison".into(),
+            |h| format!("Comparison · {}", safe_embed_text(&h, 40)),
+        );
+        CreateEmbed::new()
+            .title(title)
+            .field(a.name, summary(&a.games), true)
+            .field(b.name, summary(&b.games), true)
+    };
+    Ok(Reply::Embed(Box::new(embed.colour(0x5865F2))))
+}
+
+fn record(games: impl Iterator<Item = bool>) -> String {
+    let (n, w) = games.fold((0, 0), |(n, w), won| (n + 1, w + u32::from(won)));
+    if n == 0 {
+        return "No games".into();
+    }
+    format!(
+        "{w}W–{}L · {:.0}%",
+        n - w,
+        100.0 * f64::from(w) / f64::from(n)
+    )
+}
+
+fn summary(games: &[Game]) -> String {
+    if games.is_empty() {
+        return "No matching games.".into();
+    }
+    let total = |stat: fn(&Game) -> u32| games.iter().map(|g| f64::from(stat(g))).sum::<f64>();
+    let kda = (total(|g| g.kills) + total(|g| g.assists)) / total(|g| g.deaths).max(1.0);
+    let ratio = |n: f64, d: f64| {
+        if d > 0.0 {
+            format!("{:.0}", n / d)
+        } else {
+            "—".into()
+        }
+    };
+    let dpm = ratio(
+        60.0 * total(|g| g.damage.unwrap_or(0)),
+        total(|g| if g.damage.is_some() { g.seconds } else { 0 }),
+    );
+    let spm = ratio(60.0 * total(|g| g.souls), total(|g| g.seconds));
+    let hits = total(|g| g.hits);
+    let accuracy = if hits + total(|g| g.misses) > 0.0 {
+        format!("{}%", ratio(100.0 * hits, hits + total(|g| g.misses)))
+    } else {
+        "—".into()
+    };
+    let impacts = games.iter().filter_map(|g| g.impact);
+    let impact = match impacts.clone().count() {
+        0 => "—".into(),
+        n => format!("{:.2}", impacts.sum::<f64>() / n as f64),
+    };
+    format!(
+        "**{}**\nKDA · {kda:.2}\nDamage/min · {dpm}\nSouls/min · {spm}\nAccuracy · {accuracy}\nImpact · {impact}",
+        record(games.iter().map(|g| g.team == g.winner))
+    )
+}
+
+fn duo(a: &History, b: &History) -> CreateEmbed {
+    let index = |h: &History| {
+        h.games
+            .iter()
+            .map(|g| (g.id, g.team))
+            .collect::<HashMap<_, _>>()
+    };
+    let (left, right) = (index(a), index(b));
+    let apart = |h: &History, other: &HashMap<u64, u32>| {
+        record(
+            h.games
+                .iter()
+                .filter(|g| !other.contains_key(&g.id))
+                .map(|g| g.team == g.winner),
+        )
+    };
+    let by_id: HashMap<_, _> = b.games.iter().map(|g| (g.id, g)).collect();
+    let shared: Vec<_> = a
+        .games
+        .iter()
+        .filter_map(|g| {
+            let other = by_id.get(&g.id)?;
+            (other.team == g.team).then_some((g, *other))
+        })
+        .collect();
+    let mut embed = CreateEmbed::new()
+        .title(format!("{} + {}", a.name, b.name))
+        .field(
+            "Together",
+            record(shared.iter().map(|(g, _)| g.team == g.winner)),
+            false,
+        )
+        .field(
+            format!("{} without {}", a.name, b.name),
+            apart(a, &right),
+            true,
+        )
+        .field(
+            format!("{} without {}", b.name, a.name),
+            apart(b, &left),
+            true,
+        );
+    if shared.is_empty() {
+        return embed;
+    }
+    let mut combos = BTreeMap::new();
+    let (mut streak, mut longest) = (0, 0);
+    for (g, h) in &shared {
+        let won = g.team == g.winner;
+        streak = if won { streak + 1 } else { 0 };
+        longest = longest.max(streak);
+        combos
+            .entry((&g.hero, &h.hero))
+            .or_insert_with(Vec::new)
+            .push(won);
+    }
+    let lanes = record(
+        shared
+            .iter()
+            .filter(|(g, h)| g.lane.is_some_and(|l| l > 0) && g.lane == h.lane)
+            .map(|(g, _)| g.team == g.winner),
+    );
+    embed = embed
+        .field("Shared lane · match results", lanes, false)
+        .field("Longest win streak", longest.to_string(), true);
+    let mut pairs: Vec<_> = combos
+        .into_iter()
+        .filter(|(_, results)| results.len() >= 2)
+        .collect();
+    let rate = |v: &Vec<bool>| v.iter().filter(|w| **w).count() as f64 / v.len() as f64;
+    pairs.sort_by(|a, b| {
+        rate(&b.1)
+            .total_cmp(&rate(&a.1))
+            .then(b.1.len().cmp(&a.1.len()))
+    });
+    for (label, entry) in [
+        ("Best pair · 2+ games", pairs.first()),
+        (
+            "Lowest pair · 2+ games",
+            pairs.last().filter(|p| rate(&p.1) < rate(&pairs[0].1)),
+        ),
+    ] {
+        if let Some(((x, y), results)) = entry {
+            embed = embed.field(
+                label,
+                format!(
+                    "{} + {} · {}",
+                    safe_embed_text(x, 36),
+                    safe_embed_text(y, 36),
+                    record(results.iter().copied())
+                ),
+                false,
+            );
+        }
+    }
+    let recent = shared
+        .iter()
+        .take(5)
+        .map(|(g, h)| {
+            format!(
+                "{} `{}` · {} + {}",
+                if g.team == g.winner { "W" } else { "L" },
+                g.id,
+                safe_embed_text(&g.hero, 32),
+                safe_embed_text(&h.hero, 32)
+            )
+        })
+        .collect::<Vec<_>>();
+    embed.field("Recent games", recent.join("\n"), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opponents_are_neither_teammates_nor_solo_games() {
+        let history = |account, team| History {
+            account,
+            name: account.to_string(),
+            games: vec![
+                Game {
+                    id: 2,
+                    team,
+                    ..Game::default()
+                },
+                Game {
+                    id: 1,
+                    lane: Some(2),
+                    ..Game::default()
+                },
+            ],
+        };
+        let data = serde_json::to_value(duo(&history(1, 0), &history(2, 1))).unwrap();
+        assert_eq!(data["fields"][0]["value"], "1W–0L · 100%");
+        assert_eq!(data["fields"][1]["value"], "No games");
+        assert_eq!(data["fields"][3]["value"], "1W–0L · 100%");
+    }
+}
