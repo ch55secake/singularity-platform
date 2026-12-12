@@ -48,9 +48,7 @@ fn escape(value: &str, limit: usize) -> String {
 
 fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
     let mut images = vec![];
-    let mut svg = String::from(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="1120" font-family="DejaVu Sans,Arial,sans-serif" fill="#edf3ff" font-size="20"><rect width="1320" height="1120" fill="#0f1521"/>"##,
-    );
+    let mut svg = String::new();
     let duration = format_duration(detail.duration_s);
     write!(svg,r##"<text x="40" y="52" font-size="29" font-weight="bold">SINGULARITY</text><text x="1280" y="50" text-anchor="end" fill="#b5c3dd">MATCH {}   /   {duration}</text>"##,detail.match_id).unwrap();
     let best = detail
@@ -163,23 +161,18 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
         y += 16;
     }
     let samples = soul_leads(detail);
-    if !samples.is_empty() {
-        let peak = samples
-            .values()
-            .map(|lead| lead.abs())
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        write!(svg,r##"<text x="40" y="936" fill="#bfcee6" font-size="16">SOUL LEAD  /  PEAK {peak}</text><text x="1270" y="936" text-anchor="end" font-size="16"><tspan fill="{}">▲ {}</tspan>   /   <tspan fill="{}">▼ {}</tspan></text><path d="M40 1016 H1280" stroke="#50617a"/>"##,COLORS[0],TEAM_NAMES[0],COLORS[1],TEAM_NAMES[1]).unwrap();
+    let peak = samples.values().map(|lead| lead.abs()).max().unwrap_or(0);
+    if peak > 0 {
+        write!(svg,r##"<g transform="translate(0 {y})"><text x="40" y="46" fill="#bfcee6" font-size="16">SOUL LEAD  /  PEAK {peak}</text><text x="1270" y="46" text-anchor="end" font-size="16"><tspan fill="{}">▲ {}</tspan>   /   <tspan fill="{}">▼ {}</tspan></text><path d="M40 126 H1280" stroke="#50617a"/>"##,COLORS[0],TEAM_NAMES[0],COLORS[1],TEAM_NAMES[1]).unwrap();
         let mut last_label = 0;
         for (t, lead) in samples {
             let x = 40 + 1210 * u64::from(t) / u64::from(detail.duration_s.max(1));
             if x >= last_label + 80 {
-                write!(svg,r##"<text x="{x}" y="1104" font-size="15" fill="#98a8c3" text-anchor="middle">{}</text>"##,format_duration(t)).unwrap();
+                write!(svg,r##"<text x="{x}" y="214" font-size="15" fill="#98a8c3" text-anchor="middle">{}</text>"##,format_duration(t)).unwrap();
                 last_label = x;
             }
             let height = (lead.abs() * 64 / peak).max(i64::from(lead != 0));
-            let top = if lead >= 0 { 1016 - height } else { 1016 };
+            let top = if lead >= 0 { 126 - height } else { 126 };
             write!(
                 svg,
                 r#"<rect x="{x}" y="{top}" width="22" height="{height}" fill="{}"/>"#,
@@ -187,7 +180,15 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
             )
             .unwrap();
         }
+        svg.push_str("</g>");
+        y += 230;
+    } else if !samples.is_empty() {
+        write!(svg,r##"<text x="40" y="{}" fill="#bfcee6" font-size="16">SOULS  /  TIED AT EVERY SNAPSHOT</text>"##,y+24).unwrap();
+        y += 50;
     }
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="{y}" font-family="DejaVu Sans,Arial,sans-serif" fill="#edf3ff" font-size="20"><rect width="1320" height="{y}" fill="#0f1521"/>{svg}"##
+    );
     (svg, images)
 }
 
@@ -281,7 +282,8 @@ pub(super) async fn generate(
                 ..Default::default()
             },
         )?;
-        let mut canvas = Pixmap::new(1320, 1120).unwrap();
+        let size=tree.size().to_int_size();
+        let mut canvas = Pixmap::new(size.width(),size.height()).unwrap();
         resvg::render(&tree, Transform::identity(), &mut canvas.as_mut());
         for image in images {
             let Some(bytes) = assets.get(&image.url) else {
@@ -338,7 +340,21 @@ mod tests {
         assert_eq!(images.len(), 1);
         let png = generate(detail, friends).await.unwrap();
         let card = Pixmap::decode_png(&png).unwrap();
-        assert_eq!((card.width(), card.height()), (1320, 1120));
+        assert_eq!(card.width(), 1320);
+        assert!(card.height() < 1120);
+    }
+
+    #[test]
+    fn equal_economies_never_show_a_fictitious_lead() {
+        let mut detail = super::super::tests::sample_match();
+        detail.players.truncate(2);
+        for player in &mut detail.players {
+            player.timeline.t = vec![180, 360];
+            player.timeline.souls = vec![5600, 13000];
+        }
+        let (svg, _) = layout(&detail, &[]);
+        assert!(svg.contains("TIED AT EVERY SNAPSHOT"));
+        assert!(!svg.contains("PEAK"));
     }
 
     #[tokio::test]
