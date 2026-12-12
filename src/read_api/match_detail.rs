@@ -256,7 +256,7 @@ async fn load_damage(
     match_id: u64,
 ) -> Result<HashMap<u32, Vec<DamageSource>>, (StatusCode, Json<ErrorBody>)> {
     let sql = format!(
-        "SELECT d.dealer_slot, d.target_slot, d.source_name, d.total_damage, a.asset_name, a.asset_kind, a.image_url FROM {db}.match_damage_totals AS d INNER JOIN {db}.match_players AS dealer ON dealer.match_id = d.match_id AND dealer.player_slot = d.dealer_slot INNER JOIN {db}.match_players AS target ON target.match_id = d.match_id AND target.player_slot = d.target_slot LEFT JOIN (SELECT class_name, name AS asset_name, asset_type AS asset_kind, image_url FROM {db}.items UNION ALL SELECT class_name, name AS asset_name, asset_type AS asset_kind, image_url FROM {db}.abilities) AS a ON a.class_name = d.source_name WHERE d.match_id = {match_id} AND d.stat_type = 0 AND ifNull(dealer.team, -1) != ifNull(target.team, -2) AND d.source_name NOT IN ('Bullet', 'Melee', 'Ability', 'Misc')",
+        "SELECT d.dealer_slot, d.target_slot, d.source_name, d.total_damage, a.asset_name, a.asset_kind, a.image_url FROM {db}.match_damage_totals AS d INNER JOIN {db}.match_players AS dealer ON dealer.match_id = d.match_id AND dealer.player_slot = d.dealer_slot INNER JOIN {db}.match_players AS target ON target.match_id = d.match_id AND target.player_slot = d.target_slot LEFT JOIN (SELECT class_name, name AS asset_name, asset_type AS asset_kind, image_url FROM {db}.items UNION ALL SELECT class_name, name AS asset_name, asset_type AS asset_kind, image_url FROM {db}.abilities) AS a ON a.class_name = d.source_name WHERE d.match_id = {match_id} AND d.stat_type = 0 AND ifNull(dealer.team, -1) != ifNull(target.team, -2) AND d.source_name NOT IN ('Bullet', 'Melee', 'Ability', 'Misc') SETTINGS final = 1",
         db = state.database,
     );
     let rows = query_rows(state, &sql).await?;
@@ -335,8 +335,10 @@ async fn load_builds(
     state: &ReadApiState,
     match_id: u64,
 ) -> Result<HashMap<u32, Vec<BuildEntry>>, (StatusCode, Json<ErrorBody>)> {
+    // Apply FINAL inside the view too: unmerged asset snapshots otherwise
+    // multiply each purchase. Distinct purchases must keep their own timestamps.
     let sql = format!(
-        "SELECT player_slot, game_time_s, item_id, upgrade_id, sold_time_s, upgrade_tier, asset_name, asset_kind, asset_image_url FROM {db}.match_player_items_with_assets WHERE match_id = {match_id} AND (item_id != 0 OR upgrade_id != 0) ORDER BY player_slot, game_time_s, item_id, upgrade_id",
+        "SELECT player_slot, game_time_s, item_id, upgrade_id, sold_time_s, upgrade_tier, asset_name, asset_kind, asset_image_url FROM {db}.match_player_items_with_assets WHERE match_id = {match_id} AND (item_id != 0 OR upgrade_id != 0) ORDER BY player_slot, game_time_s, item_id, upgrade_id SETTINGS final = 1",
         db = state.database,
     );
     let rows = query_rows(state, &sql).await?;
