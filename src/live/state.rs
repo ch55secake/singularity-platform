@@ -41,6 +41,7 @@ pub(crate) struct LiveMatch {
 }
 
 pub(crate) struct LiveStore {
+    pub(super) scouts: BTreeMap<u64, (u64, Vec<super::Scout>)>,
     pub(super) heartbeats: BTreeMap<u32, u64>,
     pub(super) not_before: u64,
     path: PathBuf,
@@ -98,7 +99,7 @@ impl LiveMatch {
         due.max(self.next_attempt_at)
     }
 
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         match (self.started_at, self.ended_at) {
             (Some(started), Some(ended)) => {
                 ended.saturating_sub(started) < CANCELLED_WITHIN_SECONDS
@@ -122,6 +123,7 @@ impl LiveMatch {
 impl LiveStore {
     pub(crate) fn empty(path: PathBuf) -> Self {
         Self {
+            scouts: BTreeMap::new(),
             not_before: 0,
             path,
             matches: BTreeMap::new(),

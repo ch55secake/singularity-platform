@@ -18,6 +18,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use api::{Scout, dashboard, publish_scout};
 pub(crate) use api::{heartbeat, list, refresh, report, status};
 use state::LogLine;
 pub(crate) use state::{LiveMatch, LiveStore};

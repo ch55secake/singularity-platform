@@ -58,6 +58,51 @@ pub(crate) async fn history(
             Some((account, api.members.get(&account).cloned().unwrap_or(input)))
         })
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "unknown player"))?;
+    let games = member_games(api, account).await?;
+    Ok(Json(History {
+        account,
+        name,
+        games,
+    }))
+}
+
+// Browser requests only accept a configured name and receive no account IDs.
+pub(crate) async fn games(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<Game>>, (StatusCode, Json<ErrorBody>)> {
+    let api = &state.read_api;
+    authorize(&headers, api)?;
+    let (account, _) = member_by_name(&api.members, &name)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "unknown member"))?;
+    member_games(api, account).await.map(Json)
+}
+
+pub(crate) async fn favourites(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, Json<ErrorBody>)> {
+    let api = &state.read_api;
+    authorize(&headers, api)?;
+    let (account, _) = member_by_name(&api.members, &name)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "unknown member"))?;
+    let sql = format!("SELECT h.name AS hero, i.asset_name AS item, any(i.asset_image_url) AS icon,
+            uniqExact(p.match_id) AS games
+        FROM {db}.match_players AS p INNER JOIN {db}.match_player_items_with_assets AS i
+            ON i.match_id=p.match_id AND i.player_slot=p.player_slot
+        INNER JOIN {db}.heroes AS h ON h.id=p.hero_id
+        WHERE p.account_id={account} AND i.item_id!=0 AND notEmpty(i.asset_name)
+            AND ifNull(i.asset_kind,'')!='ability'
+        GROUP BY hero,item ORDER BY hero,games DESC,item LIMIT 8 BY hero SETTINGS max_threads=1,final=1", db=api.database);
+    query_rows(api, &sql).await.map(Json)
+}
+
+async fn member_games(
+    api: &ReadApiState,
+    account: u32,
+) -> Result<Vec<Game>, (StatusCode, Json<ErrorBody>)> {
     let sql = format!("SELECT p.match_id AS id, m.start_time AS start, m.duration_s AS seconds,
             p.team AS team, m.winning_team AS winner, p.assigned_lane AS lane,
             if(empty(h.name), 'Unknown', h.name) AS hero,
@@ -86,11 +131,7 @@ pub(crate) async fn history(
         game.impact = impact.get(&game.id).copied();
         games.push(game);
     }
-    Ok(Json(History {
-        account,
-        name,
-        games,
-    }))
+    Ok(games)
 }
 
 #[derive(Debug, Deserialize, Default)]

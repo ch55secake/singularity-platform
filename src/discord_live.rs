@@ -176,6 +176,7 @@ struct HeroStat {
 /// The live post's embeds, plus (hero, name) for each friend in the match so
 /// the after-match summary can name them.
 pub(crate) struct LivePost {
+    pub(crate) scout: Vec<crate::live::Scout>,
     pub(crate) embeds: Vec<CreateEmbed>,
     pub(crate) friends: Vec<(String, String)>,
 }
@@ -586,6 +587,21 @@ impl LiveScout {
             .map(|card| (card.hero.clone(), card.name.clone()))
             .collect();
         LivePost {
+            scout: cards
+                .iter()
+                .enumerate()
+                .flat_map(|(team, rows)| {
+                    rows.iter().map(move |card| crate::live::Scout {
+                        team: team as u8,
+                        hero: card.hero.clone(),
+                        friend: card.friend,
+                        rank: card.rank.clone(),
+                        hero_games: card.hero_games,
+                        recent: card.summary.as_ref().map(|s| (s.recent, s.wins)),
+                        stack: card.stack,
+                    })
+                })
+                .collect(),
             embeds: live_embeds(&cards, friend_teams),
             friends,
         }
