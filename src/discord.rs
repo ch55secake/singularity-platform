@@ -439,6 +439,35 @@ impl ApiClient {
         self.base_url.strip_suffix("/api").unwrap_or(&self.base_url)
     }
 
+    async fn encounters(
+        &self,
+        active: &ActiveMatch,
+        linked: &HashMap<u32, u64>,
+        reporters: &[u32],
+    ) -> crate::read_api::encounters::Records {
+        let players: Vec<_> = active.players.iter().filter_map(|p| p.account_id).collect();
+        let friends = players
+            .iter()
+            .copied()
+            .filter(|id| linked.contains_key(id) || reporters.contains(id))
+            .collect();
+        let lobby = crate::read_api::encounters::Lobby {
+            match_id: active.match_id,
+            friends,
+            players,
+        };
+        let request = self
+            .http
+            .post(format!("{}/live/encounters", self.root()))
+            .timeout(Duration::from_secs(2))
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&lobby).expect("numeric lobby fields serialize"));
+        self.request(request).await.unwrap_or_else(|error| {
+            warn!(%error, "Skipping local encounter history");
+            Default::default()
+        })
+    }
+
     async fn get_match(&self, identifier: &str) -> Result<ApiMatchDetail, ApiError> {
         self.get(&format!("matches/{}", identifier_segment(identifier)))
             .await
@@ -955,7 +984,15 @@ impl Service {
                 continue;
             }
             let names = Self::linked_names(&*self.state.lock().await);
-            let post = live.scout(&active, &linked, &names, &[]).await;
+            let post = live
+                .scout(
+                    &active,
+                    &linked,
+                    &names,
+                    &[],
+                    self.api.encounters(&active, &linked, &[]),
+                )
+                .await;
             let message = CreateMessage::new()
                 .content(live_heading(&active, ""))
                 .embeds(post.embeds)
@@ -1203,7 +1240,13 @@ impl Service {
         self.feed_waiters.lock().await.remove(&report.match_id);
         let names = Self::linked_names(&*self.state.lock().await);
         let post = live
-            .scout(&active, &linked, &names, &report.account_ids)
+            .scout(
+                &active,
+                &linked,
+                &names,
+                &report.account_ids,
+                self.api.encounters(&active, &linked, &report.account_ids),
+            )
             .await;
         let _update = self.message_update.lock().await;
         if !self
