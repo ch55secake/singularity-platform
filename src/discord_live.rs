@@ -191,6 +191,7 @@ pub(crate) struct PlayerCard {
     pub(crate) hero_games: Option<(u32, u32)>,
     pub(crate) summary: Option<Summary>,
     pub(crate) stack: Option<char>,
+    encounter: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,8 +455,9 @@ impl LiveScout {
         linked: &HashMap<u32, u64>,
         friend_names: &HashMap<u32, String>,
         friends: &[u32],
+        encounters: impl Future<Output = crate::read_api::encounters::Records>,
     ) -> LivePost {
-        let names = self.names().await;
+        let (names, encounters) = tokio::join!(self.names(), encounters);
         let is_friend =
             |account_id: u32| linked.contains_key(&account_id) || friends.contains(&account_id);
         let account_ids = live
@@ -573,6 +575,7 @@ impl LiveScout {
                     .get(&account_id)
                     .map(|history| summarize_history(history, hero_id)),
                 stack: stacks.get(&account_id).copied(),
+                encounter: encounters.get(&account_id).map(encounter_line),
             };
             cards[team].push(card);
         }
@@ -713,6 +716,29 @@ pub(crate) fn summarize_history(history: &[HistoryEntry], hero_id: u32) -> Summa
 }
 
 /// Player detail shown in each mobile-friendly scouting card.
+fn encounter_line(record: &crate::read_api::encounters::Record) -> String {
+    let mut results = Vec::new();
+    for (label, games, wins) in [
+        ("Against", record.against, record.wins_against),
+        ("With", record.together, record.wins_together),
+    ] {
+        if games > 0 {
+            results.push(format!("{label} {wins}W–{}L", games.saturating_sub(wins)));
+        }
+    }
+    let hero = safe_embed_text(&record.hero, 32);
+    let last = if hero.is_empty() {
+        String::new()
+    } else {
+        format!(" · {hero}")
+    };
+    format!(
+        "🔁 {}\nLast <t:{}:R>{last}",
+        results.join(" · "),
+        record.last_seen
+    )
+}
+
 fn live_card_value(card: &PlayerCard) -> String {
     let hero = safe_embed_text(&card.hero, 80);
     if card.friend {
@@ -756,7 +782,12 @@ fn live_card_value(card: &PlayerCard) -> String {
         .stack
         .map(|letter| format!(" · Stack {letter}"))
         .unwrap_or_default();
-    format!("{heading}\n{hero_line}\n{recent}{stack}")
+    let mut value = format!("{heading}\n{hero_line}\n{recent}{stack}");
+    if let Some(line) = &card.encounter {
+        value.push('\n');
+        value.push_str(line);
+    }
+    value
 }
 
 fn index_hero_stats(stats: Vec<HeroStat>) -> HashMap<(u32, u32), (u32, u32)> {
@@ -1075,6 +1106,26 @@ mod tests {
     }
 
     #[test]
+    fn encounters_keep_opponents_and_teammates_separate() {
+        let mut record = crate::read_api::encounters::Record {
+            against: 4,
+            wins_against: 3,
+            together: 2,
+            wins_together: 0,
+            last_seen: 12345,
+            hero: "Haze".into(),
+        };
+        assert_eq!(
+            encounter_line(&record),
+            "🔁 Against 3W–1L · With 0W–2L\nLast <t:12345:R> · Haze"
+        );
+        record.against = 0;
+        record.wins_against = 0;
+        record.hero.clear();
+        assert_eq!(encounter_line(&record), "🔁 With 0W–2L\nLast <t:12345:R>");
+    }
+
+    #[test]
     fn scouting_cards_show_hero_games_form_and_stack() {
         let summary = summarize_history(&[entry(true, 20, 5, 5, 5), entry(false, 20, 5, 5, 5)], 10);
         let card = PlayerCard {
@@ -1217,6 +1268,7 @@ mod tests {
                 &HashMap::from([(friend, 1)]),
                 &HashMap::from([(friend, "friend".to_string())]),
                 &[],
+                async { HashMap::new() },
             )
             .await;
         let message = serde_json::json!({

@@ -276,6 +276,13 @@ bot sends a new recap. Editing a message does not send a new notification.
 
 ### Collector match reports
 
+Live scouting cards mark returning players with 🔁. Against and With show
+the group's record in previously processed games with that player, followed
+by the last encounter and their hero then. Only friends in the current lobby
+count. Games with multiple friends count once; games with friends on both
+teams are excluded. The bot makes one private `POST /live/encounters` per
+lobby and skips this extra detail if the lookup fails or exceeds two seconds.
+
 The private Discord tracking commands run only in the configured channel.
 `/live` lists recent games with no end report (up to four hours); `/scout`
 reuses the latest available cards and links to lobby messages. `/tracking`
