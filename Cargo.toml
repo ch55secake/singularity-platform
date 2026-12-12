@@ -26,3 +26,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 valveprotos = { git = "https://github.com/deadlock-api/deadlock-api.git", rev = "328a51b6b1857a9092d3dd1e5c79609a2e61202d", features = ["gc-common"] }
 zstd = "0.14"
+resvg = { version = "0.51.0", default-features = false, features = ["text", "system-fonts"] }

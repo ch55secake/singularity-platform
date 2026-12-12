@@ -41,6 +41,7 @@ mod health;
 mod panels;
 mod performance;
 mod recaps;
+mod scorecard;
 mod tracking;
 
 const DEFAULT_API_URL: &str = "http://127.0.0.1:8080/api";
@@ -119,6 +120,8 @@ struct ApiMatchDetail {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ApiDetailPlayer {
+    #[serde(default)]
+    timeline: scorecard::Timeline,
     impact: Impact,
     slot: u32,
     assigned_lane: Option<u32>,
@@ -155,6 +158,7 @@ struct ApiMember {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ApiHero {
+    icon: Option<String>,
     name: String,
 }
 
@@ -2171,6 +2175,7 @@ mod tests {
 
     fn detail_player(team: i32, hero: &str, damage: u32) -> ApiDetailPlayer {
         ApiDetailPlayer {
+            timeline: scorecard::Timeline::default(),
             impact: Impact { score: 0.0 },
             slot: 1,
             assigned_lane: None,
@@ -2179,7 +2184,10 @@ mod tests {
             build: vec![],
             team,
             member: None,
-            hero: ApiHero { name: hero.into() },
+            hero: ApiHero {
+                name: hero.into(),
+                icon: None,
+            },
             kills: 8,
             deaths: 2,
             assists: 9,

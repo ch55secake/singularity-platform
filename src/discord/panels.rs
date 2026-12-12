@@ -11,10 +11,11 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Purchase {
-    kind: String,
-    name: String,
+    pub(super) kind: String,
+    pub(super) name: String,
+    pub(super) icon: Option<String>,
     t: u32,
-    sold_t: Option<u32>,
+    pub(super) sold_t: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +45,7 @@ pub(super) fn buttons(uuid: &str, web: &str) -> Vec<CreateActionRow> {
         ("builds", "Builds"),
         ("lanes", "Lanes"),
         ("awards", "Awards"),
+        ("card", "Scorecard"),
     ];
     let url = format!("{}/m/{uuid}", web.trim_end_matches('/'));
     vec![
@@ -112,34 +114,57 @@ async fn render(
     if players.is_empty() {
         return Ok(response.content("No player data for this match."));
     }
-    let (title, body) = match panel {
-        "scoreboard" => {
-            let state = state.lock().await;
-            let friends = state
-                .file
-                .live_friends
-                .get(&detail.match_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            return Ok(response
-                .content(format!("**Scoreboard · {}**", detail.match_id))
-                .embeds(super::scoreboard(&detail, friends)));
-        }
-        "builds" | "player" => return Ok(builds(&detail, slot)),
-        "teams" => ("Team stats", teams(players)),
-        "awards" => ("Match awards", awards(players)),
-        "aim" => ("Accuracy", aim(players)),
-        "lanes" => {
-            let stats: Lanes = api
-                .get(&format!(
-                    "matches/{}/lane-stats",
-                    super::identifier_segment(&detail.uuid)
-                ))
-                .await?;
-            ("Lane snapshots", lanes(players, &stats))
-        }
-        _ => return Ok(response.content("This button is no longer supported.")),
-    };
+    let (title, body) =
+        match panel {
+            "card" => {
+                let friends = state
+                    .lock()
+                    .await
+                    .file
+                    .live_friends
+                    .get(&detail.match_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let id = detail.match_id;
+                return match super::scorecard::generate(detail.clone(), friends).await {
+                    Ok(bytes) => Ok(response.new_attachment(
+                        serenity::all::CreateAttachment::bytes(bytes, format!("match-{id}.png")),
+                    )),
+                    Err(error) => {
+                        tracing::warn!(%error,"Scorecard unavailable");
+                        Ok(response
+                            .content("Scorecard unavailable.")
+                            .embeds(super::scoreboard(&detail, &[])))
+                    }
+                };
+            }
+            "scoreboard" => {
+                let state = state.lock().await;
+                let friends = state
+                    .file
+                    .live_friends
+                    .get(&detail.match_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                return Ok(response
+                    .content(format!("**Scoreboard · {}**", detail.match_id))
+                    .embeds(super::scoreboard(&detail, friends)));
+            }
+            "builds" | "player" => return Ok(builds(&detail, slot)),
+            "teams" => ("Team stats", teams(players)),
+            "awards" => ("Match awards", awards(players)),
+            "aim" => ("Accuracy", aim(players)),
+            "lanes" => {
+                let stats: Lanes = api
+                    .get(&format!(
+                        "matches/{}/lane-stats",
+                        super::identifier_segment(&detail.uuid)
+                    ))
+                    .await?;
+                ("Lane snapshots", lanes(players, &stats))
+            }
+            _ => return Ok(response.content("This button is no longer supported.")),
+        };
     let embed = CreateEmbed::new()
         .title(format!("{title} · {}", detail.match_id))
         .description(if body.is_empty() {

@@ -154,6 +154,11 @@ in Builds to switch purchase histories. Only the Website button requires
 access to the configured web address. Buttons on existing interactive posts
 continue to work after restarts while match details are retained.
 
+**Scorecard** generates a private PNG with both teams, MVP, friend names,
+stats, recent unsold items and the soul lead at complete snapshots. The
+text scoreboard remains available. For local bot runs install DejaVu Sans
+or Arial; the production image includes the font.
+
 In the configured Discord channel, `/live`, `/scout`, `/tracking`, `/status`,
 `/recent [page]` and `/refresh match_id` reply privately. `/scout` reuses
 existing cards or links to the lobby. `/refresh` requests a retry for an
