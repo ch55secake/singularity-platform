@@ -6,7 +6,7 @@ use crate::read_api::players::{Game, History};
 use std::collections::{BTreeMap, HashMap};
 
 pub(super) fn is_command(name: &str) -> bool {
-    matches!(name, "compare" | "duo")
+    matches!(name, "compare" | "duo" | "hero" | "form")
 }
 
 pub(super) fn commands() -> Vec<CreateCommand> {
@@ -25,7 +25,37 @@ pub(super) fn commands() -> Vec<CreateCommand> {
         }
         command
     };
+    let individual = |name, description| {
+        CreateCommand::new(name)
+            .description(description)
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "player",
+                    "Member or Steam ID; defaults to your linked account",
+                )
+                .max_length(100),
+            )
+            .add_option(
+                CreateCommandOption::new(CommandOptionType::String, "hero", "Filter by hero name")
+                    .max_length(60),
+            )
+    };
     vec![
+        individual(
+            "hero",
+            "Show your most played and strongest heroes, or inspect one hero",
+        ),
+        individual("form", "Compare recent results with the preceding games").add_option(
+            CreateCommandOption::new(
+                CommandOptionType::Integer,
+                "last",
+                "Games per period (default 10)",
+            )
+            .add_int_choice("5 games", 5)
+            .add_int_choice("10 games", 10)
+            .add_int_choice("20 games", 20),
+        ),
         pair("compare", "Compare two players side by side")
             .add_option(CreateCommandOption::new(
                 CommandOptionType::String,
@@ -89,6 +119,40 @@ pub(super) async fn handle(
         )));
     }
     let opts = command.data.options();
+    if matches!(command.data.name.as_str(), "hero" | "form") {
+        let input = match string_option(&opts, "player") {
+            Some(name) => name,
+            None => service.linked_account(command.user.id).await?.to_string(),
+        };
+        let mut data = history(service, &input).await?;
+        let hero = string_option(&opts, "hero");
+        if let Some(name) = &hero {
+            data.games
+                .retain(|g| g.hero.eq_ignore_ascii_case(name.trim()));
+            if data.games.is_empty() {
+                return Err(ApiError(
+                    "No games on that hero. Use /hero to see recorded picks.".into(),
+                ));
+            }
+        }
+        let title = if let Some(game) = data.games.first()
+            && data.games.iter().all(|g| g.hero == game.hero)
+        {
+            format!("{} · {}", data.name, safe_embed_text(&game.hero, 40))
+        } else {
+            data.name
+        };
+        let embed = if command.data.name == "form" {
+            form(
+                &data.games,
+                integer_option(&opts, "last").unwrap_or(10) as usize,
+            )
+            .title(format!("{title} · Recent form"))
+        } else {
+            mastery(&data.games).title(format!("{title} · Hero mastery"))
+        };
+        return Ok(Reply::Embed(Box::new(embed.colour(0x5865F2))));
+    }
     let first = string_option(&opts, "first").unwrap_or_default();
     let second = string_option(&opts, "second").unwrap_or_default();
     let (mut a, mut b) = tokio::try_join!(history(service, &first), history(service, &second))?;
@@ -119,6 +183,118 @@ pub(super) async fn handle(
             .field(b.name, summary(&b.games), true)
     };
     Ok(Reply::Embed(Box::new(embed.colour(0x5865F2))))
+}
+
+fn form(games: &[Game], window: usize) -> CreateEmbed {
+    let (recent, older) = games.split_at(window.min(games.len()));
+    let results = recent
+        .iter()
+        .map(|g| if g.team == g.winner { "🟩" } else { "🟥" })
+        .collect::<String>();
+    let mut embed = CreateEmbed::new()
+        .description(format!("Latest first · 🟩 Win · 🟥 Loss\n{results}"))
+        .field(format!("Last {}", recent.len()), summary(recent), true);
+    if older.len() >= window {
+        let previous = &older[..window];
+        let rate = |slice: &[Game]| {
+            100.0 * slice.iter().filter(|g| g.team == g.winner).count() as f64 / window as f64
+        };
+        embed = embed
+            .field(format!("Previous {window}"), summary(previous), true)
+            .field(
+                "Win rate change",
+                format!("{:+.0} percentage points", rate(recent) - rate(previous)),
+                false,
+            );
+    } else {
+        embed = embed.field(
+            "Comparison",
+            format!(
+                "Need {} more games for two full periods.",
+                2 * window - games.len()
+            ),
+            false,
+        );
+    }
+    embed
+}
+
+fn mastery(games: &[Game]) -> CreateEmbed {
+    let mut groups = BTreeMap::new();
+    for game in games {
+        groups
+            .entry(&game.hero)
+            .or_insert_with(Vec::new)
+            .push(game.team == game.winner);
+    }
+    let mut heroes: Vec<_> = groups.into_iter().collect();
+    heroes.sort_by_key(|(_, games)| std::cmp::Reverse(games.len()));
+    let mut embed =
+        CreateEmbed::new().description(format!("{} games · {} heroes", games.len(), heroes.len()));
+    let trends = heroes
+        .iter()
+        .filter(|(_, results)| results.len() >= 10)
+        .filter_map(|(hero, results)| {
+            let wins = |games: &[bool]| games.iter().filter(|won| **won).count() as i32;
+            let change = (wins(&results[..5]) - wins(&results[5..10])) * 20;
+            (change != 0).then_some((change, hero))
+        });
+    let mut changes = Vec::new();
+    for (label, entry) in [
+        (
+            "Rising",
+            trends.clone().filter(|(d, _)| *d > 0).max_by_key(|v| v.0),
+        ),
+        (
+            "Falling",
+            trends.filter(|(d, _)| *d < 0).min_by_key(|v| v.0),
+        ),
+    ] {
+        if let Some((delta, hero)) = entry {
+            changes.push(format!(
+                "{label} · {} · {delta:+} pp",
+                safe_embed_text(hero, 40)
+            ));
+        }
+    }
+    if !changes.is_empty() {
+        embed = embed.field(
+            "Win rate · last 5 vs previous 5 per hero",
+            changes.join("\n"),
+            false,
+        );
+    }
+    if heroes.len() == 1 {
+        return embed
+            .field("All games", summary(games), true)
+            .field("Last five", summary(&games[..5.min(games.len())]), true)
+            .field("Last played", format!("<t:{}:R>", games[0].start), false);
+    }
+    let line = |(hero, results): &(&String, Vec<bool>)| {
+        format!(
+            "**{}** · {}",
+            safe_embed_text(hero, 40),
+            record(results.iter().copied())
+        )
+    };
+    let picks = heroes.iter().take(6).map(line).collect::<Vec<_>>();
+    embed = embed.field("Most played", picks.join("\n"), false);
+    heroes.retain(|(_, games)| games.len() >= 5);
+    let rate = |games: &[bool]| games.iter().filter(|w| **w).count() as f64 / games.len() as f64;
+    heroes.sort_by(|a, b| rate(&b.1).total_cmp(&rate(&a.1)));
+    if !heroes.is_empty() {
+        embed = embed.field(
+            "Highest win rate · 5+ games",
+            heroes
+                .iter()
+                .take(3)
+                .map(line)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            false,
+        );
+    }
+    embed
 }
 
 fn record(games: impl Iterator<Item = bool>) -> String {
@@ -282,6 +458,42 @@ fn duo(a: &History, b: &History) -> CreateEmbed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mastery_compares_each_hero_independently_after_ten_games() {
+        let mut games = Vec::new();
+        for i in 0..10 {
+            for (hero, won) in [("Haze", i < 5), ("Vyper", i >= 5), ("Mina", i < 5)] {
+                if hero == "Mina" && i == 9 {
+                    continue;
+                }
+                games.push(Game {
+                    hero: hero.into(),
+                    winner: u32::from(!won),
+                    ..Game::default()
+                });
+            }
+        }
+        let data = serde_json::to_value(mastery(&games)).unwrap();
+        assert_eq!(
+            data["fields"][0]["value"],
+            "Rising · Haze · +100 pp\nFalling · Vyper · -100 pp"
+        );
+    }
+
+    #[test]
+    fn form_uses_two_full_non_overlapping_windows() {
+        let games: Vec<_> = (0..11)
+            .map(|i| Game {
+                team: u32::from(i >= 5),
+                ..Game::default()
+            })
+            .collect();
+        let data = serde_json::to_value(form(&games, 5)).unwrap();
+        assert_eq!(data["fields"][2]["value"], "+100 percentage points");
+        let partial = serde_json::to_value(form(&games[..9], 5)).unwrap();
+        assert_eq!(partial["fields"][1]["name"], "Comparison");
+    }
 
     #[test]
     fn opponents_are_neither_teammates_nor_solo_games() {
