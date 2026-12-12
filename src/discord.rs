@@ -914,6 +914,19 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, context: Context, interaction: Interaction) {
+        if let Interaction::Autocomplete(command) = interaction {
+            let choices = performance::autocomplete(&self.service, &command).await;
+            if let Err(error) = command
+                .create_response(
+                    &context.http,
+                    serenity::all::CreateInteractionResponse::Autocomplete(choices),
+                )
+                .await
+            {
+                warn!(%error,"Discord suggestions unavailable");
+            }
+            return;
+        }
         if let Interaction::Component(component) = interaction {
             if let Err(error) = panels::handle(&self.service, &context.http, &component).await {
                 warn!(%error, "Discord match panel failed");
@@ -1993,6 +2006,7 @@ fn command_definitions() -> Vec<CreateCommand> {
             .description("Show a player's latest match")
             .add_option(
                 CreateCommandOption::new(CommandOptionType::String, "player", "Name or account ID")
+                    .set_autocomplete(true)
                     .required(false),
             ),
         CreateCommand::new("match")
@@ -2009,6 +2023,7 @@ fn command_definitions() -> Vec<CreateCommand> {
             .description("Show player statistics")
             .add_option(
                 CreateCommandOption::new(CommandOptionType::String, "player", "Name or account ID")
+                    .set_autocomplete(true)
                     .required(false),
             )
             .add_option(

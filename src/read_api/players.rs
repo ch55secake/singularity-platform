@@ -17,6 +17,26 @@ use super::{
 
 const MAX_PLAYER_MATCHES: u32 = 100;
 
+pub(crate) async fn choices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    let api = &state.read_api;
+    authorize(&headers, api)?;
+    let sql = format!(
+        "SELECT DISTINCT name FROM {}.heroes WHERE notEmpty(name) ORDER BY name",
+        api.database
+    );
+    let heroes: Vec<_> = query_rows(api, &sql)
+        .await?
+        .iter()
+        .filter_map(|row| non_empty_string(row, "name"))
+        .collect();
+    Ok(Json(
+        serde_json::json!({"heroes":heroes,"players":api.members.values().collect::<Vec<_>>()}),
+    ))
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct History {
     pub account: u32,

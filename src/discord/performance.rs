@@ -3,7 +3,64 @@ use super::{
     CreateEmbed, Reply, Service, integer_option, parse_account_id, safe_embed_text, string_option,
 };
 use crate::read_api::players::{Game, History};
+use serenity::all::CreateAutocompleteResponse;
 use std::collections::{BTreeMap, HashMap};
+
+#[derive(serde::Deserialize)]
+struct Choices {
+    players: Vec<String>,
+    heroes: Vec<String>,
+}
+
+pub(super) async fn autocomplete(
+    service: &Service,
+    command: &CommandInteraction,
+) -> CreateAutocompleteResponse {
+    let mut response = CreateAutocompleteResponse::new();
+    let Some(input) = command.data.autocomplete() else {
+        return response;
+    };
+    if command.channel_id != service.config.channel_id {
+        return response;
+    }
+    let api = &service.api;
+    let req = api
+        .http
+        .get(format!("{}/live/choices", api.root()))
+        .timeout(std::time::Duration::from_millis(1500));
+    let Ok(data) = api.request::<Choices>(req).await else {
+        return response;
+    };
+    let mut names = if input.name == "hero" {
+        data.heroes
+    } else {
+        data.players
+    };
+    if is_command(&command.data.name) && input.name != "hero" {
+        names.extend(
+            service
+                .state
+                .lock()
+                .await
+                .file
+                .links
+                .values()
+                .map(|l| l.discord_name.clone()),
+        );
+    }
+    let query = input.value.trim().to_lowercase();
+    names.retain(|s| {
+        !s.is_empty()
+            && s.encode_utf16().count() <= if input.name == "hero" { 60 } else { 100 }
+            && s.to_lowercase().contains(&query)
+    });
+    names.sort_by_key(|s| (!s.to_lowercase().starts_with(&query), s.to_lowercase()));
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    for name in names.into_iter().take(25) {
+        response = response.add_string_choice(&name, &name);
+    }
+    response
+}
 
 pub(super) fn is_command(name: &str) -> bool {
     matches!(name, "compare" | "duo" | "hero" | "form")
@@ -20,6 +77,7 @@ pub(super) fn commands() -> Vec<CreateCommand> {
                     "Member name, linked Discord name or Steam ID",
                 )
                 .required(true)
+                .set_autocomplete(true)
                 .max_length(100),
             );
         }
@@ -34,10 +92,12 @@ pub(super) fn commands() -> Vec<CreateCommand> {
                     "player",
                     "Member or Steam ID; defaults to your linked account",
                 )
+                .set_autocomplete(true)
                 .max_length(100),
             )
             .add_option(
                 CreateCommandOption::new(CommandOptionType::String, "hero", "Filter by hero name")
+                    .set_autocomplete(true)
                     .max_length(60),
             )
     };
@@ -57,11 +117,14 @@ pub(super) fn commands() -> Vec<CreateCommand> {
             .add_int_choice("20 games", 20),
         ),
         pair("compare", "Compare two players side by side")
-            .add_option(CreateCommandOption::new(
-                CommandOptionType::String,
-                "hero",
-                "Only games on this hero",
-            ))
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "hero",
+                    "Only games on this hero",
+                )
+                .set_autocomplete(true),
+            )
             .add_option(
                 CreateCommandOption::new(
                     CommandOptionType::Integer,
@@ -78,7 +141,7 @@ pub(super) fn commands() -> Vec<CreateCommand> {
     ]
 }
 
-async fn history(service: &Service, input: &str) -> Result<History, ApiError> {
+pub(super) async fn history(service: &Service, input: &str) -> Result<History, ApiError> {
     let input = input.trim();
     let linked = {
         let state = service.state.lock().await;
@@ -309,7 +372,7 @@ fn record(games: impl Iterator<Item = bool>) -> String {
     )
 }
 
-fn summary(games: &[Game]) -> String {
+pub(super) fn summary(games: &[Game]) -> String {
     if games.is_empty() {
         return "No matching games.".into();
     }
