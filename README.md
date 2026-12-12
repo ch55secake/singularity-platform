@@ -142,8 +142,14 @@ provides `/link`, `/last`, `/match`, `/stats`, and `/leaderboard`. Apply
 `schema/005_match_events.sql` so the parser can publish the notification
 cursor.
 
-Post-match notifications, `/last`, and `/match` include private Discord views
-for builds, lane snapshots, team stats, awards, and accuracy. Select a player
+Post-match notifications, `/last`, and `/match` highlight friends and match
+leaders, with MVP based on the highest impact score. `/session` shows the
+group record and streak, saved across restarts. Only posted results with
+friends identified on one side count. Two hours between the end of one game
+and the next start resets the session. Looking up matches never counts them.
+
+Private Discord views cover the full scoreboard, builds, lane snapshots,
+team stats, awards, and accuracy. Select a player
 in Builds to switch purchase histories. Only the Website button requires
 access to the configured web address. Buttons on existing interactive posts
 continue to work after restarts while match details are retained.

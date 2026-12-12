@@ -100,6 +100,7 @@ struct ApiLiveMatch {
 #[derive(Debug, Clone, Deserialize)]
 struct ApiMatchDetail {
     uuid: String,
+    start_time: u32,
     match_id: u64,
     duration_s: u32,
     mode: String,
@@ -109,6 +110,7 @@ struct ApiMatchDetail {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ApiDetailPlayer {
+    impact: Impact,
     slot: u32,
     assigned_lane: Option<u32>,
     souls: u32,
@@ -122,6 +124,11 @@ struct ApiDetailPlayer {
     assists: u32,
     hero_damage: u32,
     aim: ApiAim,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Impact {
+    score: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -175,6 +182,8 @@ struct LinkedAccount {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StateFile {
+    #[serde(default)]
+    session: Session,
     version: u32,
     initialized: bool,
     last_start_time: u32,
@@ -507,6 +516,14 @@ impl Service {
         match command.data.name.as_str() {
             "link" => self.handle_link(command, &options).await,
             "last" => self.handle_last(command, &options).await,
+            "session" => {
+                let session = self.state.lock().await.file.session;
+                Ok(Reply::Text(if session.active_at(now_seconds()) {
+                    format!("**Session** · {}", session.record())
+                } else {
+                    "No active session. A new one starts with the next group result.".into()
+                }))
+            }
             "match" => self.handle_match(&options).await,
             "stats" => self.handle_stats(command, &options).await,
             "leaderboard" => self.handle_leaderboard(&options).await,
@@ -568,7 +585,7 @@ impl Service {
             .first()
             .ok_or_else(|| ApiError("That player has no processed matches yet.".into()))?;
         let detail = self.api.get_match(&recent.uuid).await?;
-        Ok(Reply::Post(self.match_post(&detail, &[], &[])))
+        Ok(Reply::Post(self.lookup_post(&detail).await))
     }
 
     async fn handle_match(&self, options: &[ResolvedOption<'_>]) -> Result<Reply, ApiError> {
@@ -578,7 +595,7 @@ impl Service {
             ));
         };
         let detail = self.api.get_match(&identifier).await?;
-        Ok(Reply::Post(self.match_post(&detail, &[], &[])))
+        Ok(Reply::Post(self.lookup_post(&detail).await))
     }
 
     async fn handle_stats(
@@ -680,16 +697,21 @@ impl Service {
         }
     }
 
-    /// The after-match post. `played_by` lists the Discord users whose
-    /// collectors reported the match; `friend_heroes` maps heroes to friends'
-    /// names from the live post.
-    fn match_post(
-        &self,
-        detail: &ApiMatchDetail,
-        played_by: &[u64],
-        friend_heroes: &[(String, String)],
-    ) -> Post {
-        match_post(detail, played_by, friend_heroes, &self.config.web_url)
+    async fn lookup_post(&self, detail: &ApiMatchDetail) -> Post {
+        let state = self.state.lock().await;
+        let friends = state
+            .file
+            .live_friends
+            .get(&detail.match_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        match_post(
+            detail,
+            &[],
+            friends,
+            &self.config.web_url,
+            state.file.session,
+        )
     }
 
     fn stats_embed(&self, player: &ApiPlayerAverage, last: Option<u32>) -> CreateEmbed {
@@ -750,7 +772,7 @@ impl EventHandler for Handler {
 
     async fn interaction_create(&self, context: Context, interaction: Interaction) {
         if let Interaction::Component(component) = interaction {
-            if let Err(error) = panels::handle(&self.service.api, &context.http, &component).await {
+            if let Err(error) = panels::handle(&self.service, &context.http, &component).await {
                 warn!(%error, "Discord match panel failed");
             }
             return;
@@ -1261,13 +1283,15 @@ impl Service {
                     .get(&event.match_id)
                     .cloned()
                     .unwrap_or_default();
-                let post = self.match_post(&detail, &played_by, &friends);
+                let session = state.file.session.with_match(&detail, &friends);
+                let post = match_post(&detail, &played_by, &friends, &self.config.web_url, session);
                 let message = CreateMessage::new()
                     .content(post.content)
                     .components(post.components)
                     .embeds(post.embeds)
                     .allowed_mentions(CreateAllowedMentions::new());
                 self.service_send_message(&http, message).await?;
+                state.file.session = session;
             }
             state.file.last_start_time = event.start_time;
             state.file.last_match_id = event.match_id;
@@ -1327,36 +1351,132 @@ fn match_found_text(report: &ApiLiveMatch, linked: &HashMap<u32, u64>) -> String
 }
 
 /// The after-match post: result line, then one player card per team member.
+type Friends = [(String, String)];
+
+fn friend_name<'a>(player: &'a ApiDetailPlayer, friends: &'a Friends) -> Option<&'a str> {
+    friends
+        .iter()
+        .find(|(hero, name)| *hero == player.hero.name && !name.trim().is_empty())
+        .map(|(_, name)| name.as_str())
+        .or_else(|| player.member.as_ref().map(|member| member.name.as_str()))
+        .filter(|s| !s.trim().is_empty())
+}
+
+// Opposing friends and unscouted lobbies have no single group result.
+fn group_win(detail: &ApiMatchDetail, friends: &Friends) -> Option<bool> {
+    let mut teams = detail
+        .players
+        .iter()
+        .filter(|p| friend_name(p, friends).is_some())
+        .map(|p| p.team);
+    let team = teams.next()?;
+    (matches!(detail.winning_team, 0 | 1) && teams.all(|other| other == team))
+        .then_some(team == detail.winning_team)
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Session {
+    last_id: u64,
+    end: u64,
+    wins: u32,
+    losses: u32,
+    streak: i32,
+}
+
+impl Session {
+    fn active_at(self, time: u64) -> bool {
+        self.end != 0 && time < self.end + 2 * 3600
+    }
+
+    fn with_match(self, detail: &ApiMatchDetail, friends: &Friends) -> Self {
+        let Some(won) = group_win(detail, friends) else {
+            return self;
+        };
+        if detail.match_id == self.last_id {
+            return self;
+        }
+        let start = u64::from(detail.start_time);
+        let mut next = if self.active_at(start) {
+            self
+        } else {
+            Self::default()
+        };
+        next.end = next.end.max(start + u64::from(detail.duration_s));
+        next.last_id = detail.match_id;
+        if won {
+            next.wins += 1;
+            next.streak = next.streak.max(0) + 1;
+        } else {
+            next.losses += 1;
+            next.streak = next.streak.min(0) - 1;
+        }
+        next
+    }
+
+    fn record(self) -> String {
+        let mut text = format!("{}W – {}L", self.wins, self.losses);
+        if self.streak >= 2 {
+            text.push_str(&format!(" · 🔥 {}-win streak", self.streak));
+        } else if self.streak <= -2 {
+            text.push_str(&format!(" · {} losses in a row", -self.streak));
+        }
+        text
+    }
+}
+
+fn highlights(detail: &ApiMatchDetail, friends: &Friends) -> String {
+    let mut lines = vec![];
+    let mut add = |label: &str, metric: fn(&ApiDetailPlayer) -> f64, mvp: bool| {
+        let Some(best) = detail.players.iter().map(metric).max_by(f64::total_cmp) else {
+            return;
+        };
+        if !mvp && best == 0.0 {
+            return;
+        }
+        let winners = detail
+            .players
+            .iter()
+            .filter(|p| metric(p) == best)
+            .collect::<Vec<_>>();
+        if winners.len() > 2 || winners.len() == detail.players.len() {
+            return;
+        }
+        let names = winners
+            .iter()
+            .map(|p| safe_embed_text(friend_name(p, friends).unwrap_or(&p.hero.name), 36))
+            .collect::<Vec<_>>()
+            .join(" & ");
+        let value = if mvp {
+            format!("{best:.2} impact")
+        } else {
+            format_thousands(best as u32)
+        };
+        lines.push(format!("{label} · **{names}** · {value}"));
+    };
+    add("👑 MVP", |p| p.impact.score, true);
+    add("💥 Damage", |p| f64::from(p.hero_damage), false);
+    add("🤝 Assists", |p| f64::from(p.assists), false);
+    add("💰 Souls", |p| f64::from(p.souls), false);
+    lines.join("\n")
+}
+
 fn match_post(
     detail: &ApiMatchDetail,
     played_by: &[u64],
-    friend_heroes: &[(String, String)],
+    friends: &Friends,
     web_url: &str,
+    session: Session,
 ) -> Post {
-    let friend_of = |player: &ApiDetailPlayer| {
-        friend_heroes
-            .iter()
-            .find(|(hero, _)| *hero == player.hero.name)
-            .map(|(_, name)| name.clone())
-            .or_else(|| player.member.as_ref().map(|member| member.name.clone()))
-    };
-    let our_teams = detail
-        .players
-        .iter()
-        .filter(|player| friend_of(player).is_some())
-        .map(|player| player.team)
-        .collect::<Vec<_>>();
-    let result = if our_teams.is_empty() {
-        "🏁 **Match complete**"
-    } else if our_teams.contains(&detail.winning_team) {
-        "✅ **Victory**"
-    } else {
-        "❌ **Defeat**"
+    let outcome = group_win(detail, friends);
+    let (result, colour) = match outcome {
+        Some(true) => ("🏆 **Victory**", 0x32996A_u32),
+        Some(false) => ("❌ **Defeat**", 0xC44C50),
+        None => ("🏁 **Match complete**", 0x5865F2),
     };
     let mut content = format!(
-        "{result} · **{}** · {}",
-        detail.mode,
-        format_duration(detail.duration_s)
+        "{result} · {} · **{}**",
+        format_duration(detail.duration_s),
+        detail.mode
     );
     if !played_by.is_empty() {
         let users = played_by
@@ -1366,18 +1486,71 @@ fn match_post(
         content.push_str(&format!("\n👥 {}", users.join(", ")));
     }
 
+    let mut recap = CreateEmbed::new().colour(colour);
+    if outcome.is_none()
+        && let Some(team) = TEAM_NAMES.get(detail.winning_team as usize)
+    {
+        recap = recap.description(format!("🏆 **{team}** won"));
+    }
+    for p in &detail.players {
+        if let Some(name) = friend_name(p, friends) {
+            let aim = if p.aim.shots_hit + p.aim.shots_missed > 0 {
+                format!(" · {:.0}% accuracy", accuracy(p) * 100.0)
+            } else {
+                String::new()
+            };
+            recap = recap.field(
+                format!(
+                    "{} — {}",
+                    safe_embed_text(name, 48),
+                    safe_embed_text(&p.hero.name, 40)
+                ),
+                format!(
+                    "**{} / {} / {}** · {} damage{aim}",
+                    p.kills,
+                    p.deaths,
+                    p.assists,
+                    format_thousands(p.hero_damage)
+                ),
+                false,
+            );
+        }
+    }
+    let highlights = highlights(detail, friends);
+    if !highlights.is_empty() {
+        recap = recap.field("Match highlights", highlights, false);
+    }
+    if session.last_id == detail.match_id && session.end != 0 {
+        recap = recap.field("Session", session.record(), false);
+    }
+    let recap = recap.footer(serenity::all::CreateEmbedFooter::new(format!(
+        "Match {}",
+        detail.match_id
+    )));
+    Post {
+        content,
+        embeds: vec![recap],
+        components: panels::buttons(&detail.uuid, web_url),
+    }
+}
+
+fn scoreboard(detail: &ApiMatchDetail, friends: &Friends) -> Vec<CreateEmbed> {
     let top_damage = detail
         .players
         .iter()
         .map(|player| player.hero_damage)
         .max()
         .unwrap_or_default();
-    let our_team = our_teams.first().copied();
+    let our_team = detail
+        .players
+        .iter()
+        .find(|p| friend_name(p, friends).is_some())
+        .map(|p| p.team);
     let mut teams = vec![0, 1];
     if our_team == Some(1) {
         teams.reverse();
     }
-    let embeds = teams
+    teams
         .into_iter()
         .filter_map(|team| {
             let players = detail
@@ -1399,9 +1572,8 @@ fn match_post(
             let mut embed = CreateEmbed::new().title(title).colour(TEAM_COLOURS[index]);
             for player in players {
                 let hero = safe_embed_text(&player.hero.name, 80);
-                let player_name = friend_of(player)
-                    .filter(|name| !name.trim().is_empty())
-                    .map(|name| safe_embed_text(&name, 96));
+                let player_name =
+                    friend_name(player, friends).map(|name| safe_embed_text(name, 48));
                 let field_name = player_name
                     .map(|name| format!("{hero} · {name}"))
                     .unwrap_or(hero);
@@ -1425,26 +1597,7 @@ fn match_post(
             }
             Some(embed)
         })
-        .collect::<Vec<_>>();
-    let embeds = match embeds.split_last() {
-        Some((last, rest)) => {
-            let mut embeds = rest.to_vec();
-            embeds.push(
-                last.clone()
-                    .footer(serenity::all::CreateEmbedFooter::new(format!(
-                        "Match {} · K/D/A: kills / deaths / assists · Accuracy: shots hit / shots fired",
-                        detail.match_id
-                    ))),
-            );
-            embeds
-        }
-        None => embeds,
-    };
-    Post {
-        content,
-        embeds,
-        components: panels::buttons(&detail.uuid, web_url),
-    }
+        .collect()
 }
 
 /// 47104 -> "47.1k".
@@ -1458,6 +1611,7 @@ fn format_thousands(value: u32) -> String {
 
 fn command_definitions() -> Vec<CreateCommand> {
     vec![
+        CreateCommand::new("session").description("Show the group's current record and streak"),
         CreateCommand::new("link")
             .description("Link your Steam profile or account ID")
             .add_option(
@@ -1634,6 +1788,7 @@ fn player_path(path: &str, last_matches: Option<u32>) -> String {
 
 fn empty_state() -> StateFile {
     StateFile {
+        session: Session::default(),
         version: 1,
         initialized: false,
         last_start_time: 0,
@@ -1685,6 +1840,7 @@ mod tests {
 
     fn detail_player(team: i32, hero: &str, damage: u32) -> ApiDetailPlayer {
         ApiDetailPlayer {
+            impact: Impact { score: 0.0 },
             slot: 1,
             assigned_lane: None,
             souls: 10000,
@@ -1706,9 +1862,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn summary_puts_our_team_first_and_marks_the_result() {
-        let detail = ApiMatchDetail {
+    fn sample_match() -> ApiMatchDetail {
+        ApiMatchDetail {
+            start_time: 1000,
             uuid: "abc".into(),
             match_id: 7,
             duration_s: 1910,
@@ -1719,16 +1875,60 @@ mod tests {
                 detail_player(1, "Vyper", 47_104),
                 detail_player(1, "Bebop", 12_000),
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn session_tracks_streaks_and_skips_ambiguous_results() {
+        let mut detail = sample_match();
+        let friends = [("Haze".into(), "friend".into())];
+        let first = Session::default().with_match(&detail, &friends);
+        assert_eq!(first.with_match(&detail, &friends).wins, 1);
+        detail.match_id += 1;
+        detail.start_time = first.end as u32 + 300;
+        let second = first.with_match(&detail, &friends);
+        assert!(second.record().contains("2-win streak"));
+        detail.match_id += 1;
+        detail.winning_team = 1;
+        let third = second.with_match(&detail, &friends);
+        assert_eq!((third.wins, third.losses, third.streak), (2, 1, -1));
+        detail.match_id += 1;
+        detail.start_time = third.end as u32 + 7200;
+        let reset = third.with_match(&detail, &friends);
+        assert_eq!((reset.wins, reset.losses), (0, 1));
+        assert_eq!(third.with_match(&detail, &[]).last_id, third.last_id);
+        detail.players[1].member = Some(ApiMember {
+            name: "opponent".into(),
+        });
+        assert_eq!(group_win(&detail, &friends), None);
+    }
+
+    #[test]
+    fn public_recap_focuses_on_friends_and_private_scoreboard_shows_both_teams() {
+        let mut detail = sample_match();
+        detail.players[0].impact.score = 1.8;
         let friends = [("Vyper".to_string(), "hobnobs".to_string())];
 
-        let post = match_post(&detail, &[5], &friends, "http://rake/");
+        let post = match_post(&detail, &[5], &friends, "http://rake/", Session::default());
 
-        assert_eq!(post.content, "❌ **Defeat** · **6v6** · 31:50\n👥 <@5>");
+        assert_eq!(post.content, "❌ **Defeat** · 31:50 · **6v6**\n👥 <@5>");
         let rows = serde_json::to_value(&post.components).unwrap();
-        assert_eq!(rows[1]["components"][0]["url"], "http://rake/m/abc");
-        assert_eq!(rows[0]["components"][0]["custom_id"], "match:builds:abc");
-        let embeds = serde_json::to_value(&post.embeds).unwrap();
+        assert_eq!(rows[1]["components"][2]["url"], "http://rake/m/abc");
+        assert_eq!(
+            rows[0]["components"][0]["custom_id"],
+            "match:scoreboard:abc"
+        );
+        let recap = serde_json::to_value(&post.embeds).unwrap();
+        assert_eq!(recap[0]["fields"][0]["name"], "hobnobs — Vyper");
+        assert!(
+            recap[0]["fields"][1]["value"]
+                .as_str()
+                .unwrap()
+                .contains("MVP · **Haze**")
+        );
+        assert!(!recap.to_string().contains("Bebop"));
+        assert_eq!(recap[0]["footer"]["text"], "Match 7");
+        let embeds = serde_json::to_value(scoreboard(&detail, &friends)).unwrap();
         assert_eq!(embeds[0]["title"], "🔵 Archmother");
         assert_eq!(embeds[1]["title"], "🟠 Hidden King · Victory 🏆");
         let ours = &embeds[0]["fields"][0];
@@ -1746,12 +1946,6 @@ mod tests {
                 .unwrap()
                 .contains("Accuracy · **30%**")
         );
-        assert!(
-            embeds[1]["footer"]["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("Match 7")
-        );
     }
 
     /// Prints the summary post for a saved `/api/matches/{id}` response.
@@ -1766,6 +1960,7 @@ mod tests {
             &[1],
             &[(hero, "friend".into())],
             "http://192.168.1.110",
+            Session::default(),
         );
         let message = serde_json::json!({"content": post.content, "embeds": post.embeds});
         println!("{message}");

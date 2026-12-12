@@ -37,27 +37,32 @@ struct LaneSouls {
 }
 
 pub(super) fn buttons(uuid: &str, web: &str) -> Vec<CreateActionRow> {
+    let button =
+        |id: &str, label: &str| CreateButton::new(format!("match:{id}:{uuid}")).label(label);
     let panels = [
+        ("scoreboard", "Scoreboard"),
         ("builds", "Builds"),
         ("lanes", "Lanes"),
-        ("teams", "Team stats"),
         ("awards", "Awards"),
-        ("aim", "Accuracy"),
     ];
     let url = format!("{}/m/{uuid}", web.trim_end_matches('/'));
     vec![
         CreateActionRow::Buttons(
             panels
                 .into_iter()
-                .map(|(id, label)| CreateButton::new(format!("match:{id}:{uuid}")).label(label))
+                .map(|(id, label)| button(id, label))
                 .collect(),
         ),
-        CreateActionRow::Buttons(vec![CreateButton::new_link(url).label("Website")]),
+        CreateActionRow::Buttons(vec![
+            button("teams", "Team stats"),
+            button("aim", "Accuracy"),
+            CreateButton::new_link(url).label("Website"),
+        ]),
     ]
 }
 
 pub(super) async fn handle(
-    api: &ApiClient,
+    service: &super::Service,
     http: &Http,
     click: &ComponentInteraction,
 ) -> Result<(), Box<serenity::Error>> {
@@ -81,7 +86,7 @@ pub(super) async fn handle(
         }
         _ => return Ok(()),
     };
-    let response = match render(api, panel, uuid, slot).await {
+    let response = match render(&service.api, panel, uuid, slot, &service.state).await {
         Ok(response) => response,
         Err(error) => {
             tracing::warn!(%error, panel, "Match panel unavailable");
@@ -99,6 +104,7 @@ async fn render(
     panel: &str,
     uuid: &str,
     slot: Option<u32>,
+    state: &tokio::sync::Mutex<super::State>,
 ) -> Result<EditInteractionResponse, ApiError> {
     let detail = api.get_match(uuid).await?;
     let players = &detail.players;
@@ -107,6 +113,18 @@ async fn render(
         return Ok(response.content("No player data for this match."));
     }
     let (title, body) = match panel {
+        "scoreboard" => {
+            let state = state.lock().await;
+            let friends = state
+                .file
+                .live_friends
+                .get(&detail.match_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            return Ok(response
+                .content(format!("**Scoreboard · {}**", detail.match_id))
+                .embeds(super::scoreboard(&detail, friends)));
+        }
         "builds" | "player" => return Ok(builds(&detail, slot)),
         "teams" => ("Team stats", teams(players)),
         "awards" => ("Match awards", awards(players)),
@@ -302,9 +320,25 @@ mod tests {
         };
         let uuid = std::env::var("SINGULARITY_PREVIEW_UUID").unwrap();
         let mut selected = None;
-        for panel in ["builds", "player", "lanes", "teams", "awards", "aim"] {
-            let response = render(&api, panel, &uuid, selected).await.unwrap();
+        let state = tokio::sync::Mutex::new(crate::discord::State {
+            path: Default::default(),
+            file: crate::discord::empty_state(),
+        });
+        for panel in [
+            "scoreboard",
+            "builds",
+            "player",
+            "lanes",
+            "teams",
+            "awards",
+            "aim",
+        ] {
+            let response = render(&api, panel, &uuid, selected, &state).await.unwrap();
             let json = serde_json::to_value(response).unwrap();
+            if panel == "scoreboard" {
+                assert_eq!(json["embeds"].as_array().unwrap().len(), 2);
+                continue;
+            }
             let embed = &json["embeds"][0];
             let body = embed["description"].as_str().unwrap();
             assert!((1..=4096).contains(&body.encode_utf16().count()));
