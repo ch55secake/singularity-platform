@@ -276,6 +276,16 @@ bot sends a new recap. Editing a message does not send a new notification.
 
 ### Collector match reports
 
+Discord posts a session recap after two hours without another group game.
+The sessions API uses the same gap from the previous game’s end. Recaps
+count games with an unambiguous group result, sum time played without breaks,
+and compare the win rate with the previous session in percentage points.
+Session MVP uses cumulative impact. Kills and souls per minute use each
+friend’s own games. Pending recaps persist across restarts. A collector game
+started before the cutoff holds the recap for up to four hours from start
+without an end, or two hours after a reported end while results are pending.
+Recovered games can contribute to an open recap but never reopen a sent one.
+
 Friend recaps compare kills, assists, hero damage, healing and souls with
 earlier processed games in the same game and match mode. A personal best
 requires ten prior samples for that stat, a hero best five on that hero.

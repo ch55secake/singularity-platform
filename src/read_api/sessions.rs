@@ -15,7 +15,7 @@ use super::{
     number_u32, number_u64, query_rows, round_score,
 };
 
-const SESSION_GAP_SECONDS: u32 = 90 * 60;
+use crate::SESSION_GAP_SECONDS;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SessionSummary {
@@ -276,11 +276,11 @@ mod tests {
     }
 
     #[test]
-    fn session_boundary_uses_90_minutes_since_previous_match_end() {
+    fn session_boundary_uses_two_hours_since_previous_match_end() {
         let sessions = group_sessions(vec![
             session_match(1, 1_000, 600, &[("Oscar", 0)]),
-            session_match(2, 6_999, 600, &[("Max", 1)]),
-            session_match(3, 12_999, 600, &[("Oscar", 0), ("Max", 1)]),
+            session_match(2, 8_799, 600, &[("Max", 1)]),
+            session_match(3, 16_599, 600, &[("Oscar", 0), ("Max", 1)]),
         ]);
 
         assert_eq!(sessions.len(), 2);
