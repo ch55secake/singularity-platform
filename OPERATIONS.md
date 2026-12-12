@@ -274,6 +274,17 @@ until the recap replaces them. The bot saves message IDs and phases across
 restarts. If no live message exists or Discord reports it was deleted, the
 bot sends a new recap. Editing a message does not send a new notification.
 
+### Replay insights
+
+The Discord **Replay** button opens a private player selector. Jungle income
+and death losses use recorded player snapshots. The heatmap groups deaths
+into a 5×5 grid. Time at zero health and proximity to objectives use path
+samples, not kill or capture credit. Comebacks use complete team snapshots.
+Camp clears estimate when the last observed neutral in a 450-unit cluster
+disappeared, without assigning the clear to a player. First item purchases
+are compared with at least three prior games on that hero in the same mode
+and queue. Missing replay data leaves the remaining statistics available.
+
 ### Collector match reports
 
 `/compare first:Oscar second:Max` compares recorded games privately. Filter

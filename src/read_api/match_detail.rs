@@ -34,6 +34,9 @@ struct KillTypes {
 
 #[derive(Debug, Serialize, Clone, Default)]
 struct Timeline {
+    jungle: Option<u32>,
+    neutrals: Option<u32>,
+    death_loss: Option<u32>,
     t: Vec<u32>,
     souls: Vec<u32>,
     hero_damage: Vec<u32>,
@@ -228,7 +231,7 @@ async fn load_timelines(
     match_id: u64,
 ) -> Result<HashMap<u32, Timeline>, (StatusCode, Json<ErrorBody>)> {
     let sql = format!(
-        "SELECT player_slot, snapshot_time_s, ifNull(net_worth, 0) AS souls, ifNull(player_damage, 0) AS hero_damage FROM {db}.match_player_stats WHERE match_id = {match_id} ORDER BY player_slot, snapshot_time_s",
+        "SELECT player_slot, snapshot_time_s, ifNull(net_worth, 0) AS souls, ifNull(player_damage, 0) AS hero_damage, gold_neutral_creep + ifNull(gold_neutral_creep_orbs, 0) AS jungle, neutral_kills AS neutrals, gold_death_loss AS death_loss FROM {db}.match_player_stats WHERE match_id = {match_id} ORDER BY player_slot, snapshot_time_s",
         db = state.database,
     );
     let rows = query_rows(state, &sql).await?;
@@ -238,6 +241,9 @@ async fn load_timelines(
             continue;
         };
         let timeline = timelines.entry(slot).or_default();
+        timeline.jungle = super::number_u32(&row, "jungle");
+        timeline.neutrals = super::number_u32(&row, "neutrals");
+        timeline.death_loss = super::number_u32(&row, "death_loss");
         timeline
             .t
             .push(super::number_u32(&row, "snapshot_time_s").unwrap_or_default());
