@@ -539,7 +539,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 [[package]]
 name = "haste"
 version = "0.0.0"
-source = "git+https://github.com/blukai/haste.git?rev=7ce32e67ba107f256777a10fe0cb19b7812dd187#7ce32e67ba107f256777a10fe0cb19b7812dd187"
+source = "git+https://github.com/blukai/haste.git?rev=844ba29054ee48990405d90dd623ca38510ed6b9#844ba29054ee48990405d90dd623ca38510ed6b9"
 dependencies = [
  "haste_core",
 ]
@@ -547,7 +547,7 @@ dependencies = [
 [[package]]
 name = "haste_core"
 version = "0.0.0"
-source = "git+https://github.com/blukai/haste.git?rev=7ce32e67ba107f256777a10fe0cb19b7812dd187#7ce32e67ba107f256777a10fe0cb19b7812dd187"
+source = "git+https://github.com/blukai/haste.git?rev=844ba29054ee48990405d90dd623ca38510ed6b9#844ba29054ee48990405d90dd623ca38510ed6b9"
 dependencies = [
  "anyhow",
  "haste_vartype",
@@ -561,7 +561,7 @@ dependencies = [
 [[package]]
 name = "haste_vartype"
 version = "0.0.0"
-source = "git+https://github.com/blukai/haste.git?rev=7ce32e67ba107f256777a10fe0cb19b7812dd187#7ce32e67ba107f256777a10fe0cb19b7812dd187"
+source = "git+https://github.com/blukai/haste.git?rev=844ba29054ee48990405d90dd623ca38510ed6b9#844ba29054ee48990405d90dd623ca38510ed6b9"
 dependencies = [
  "thiserror 1.0.69",
 ]
