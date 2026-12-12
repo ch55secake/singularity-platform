@@ -17,6 +17,82 @@ use super::{
 
 const MAX_PLAYER_MATCHES: u32 = 100;
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct History {
+    pub account: u32,
+    pub name: String,
+    pub games: Vec<Game>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Game {
+    pub id: u64,
+    pub start: u32,
+    pub seconds: u32,
+    pub team: u32,
+    pub winner: u32,
+    pub lane: Option<u32>,
+    pub hero: String,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub souls: u32,
+    pub damage: Option<u32>,
+    pub hits: u32,
+    pub misses: u32,
+    pub impact: Option<f64>,
+}
+
+// Only available to the bot, outside the website proxy. Do not expose
+// Steam IDs or the per-game roster through public player summaries.
+pub(crate) async fn history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<String>,
+) -> Result<Json<History>, (StatusCode, Json<ErrorBody>)> {
+    let api = &state.read_api;
+    authorize(&headers, api)?;
+    let (account, name) = member_by_name(&api.members, input.trim())
+        .or_else(|| {
+            let account = input.parse::<u32>().ok().filter(|id| *id != 0)?;
+            Some((account, api.members.get(&account).cloned().unwrap_or(input)))
+        })
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "unknown player"))?;
+    let sql = format!("SELECT p.match_id AS id, m.start_time AS start, m.duration_s AS seconds,
+            p.team AS team, m.winning_team AS winner, p.assigned_lane AS lane,
+            if(empty(h.name), 'Unknown', h.name) AS hero,
+            ifNull(p.kills,0) AS kills, ifNull(p.deaths,0) AS deaths,
+            ifNull(p.assists,0) AS assists, ifNull(p.net_worth,0) AS souls,
+            if(s.match_id=0, NULL, s.damage) AS damage,
+            ifNull(s.hits,0) AS hits, ifNull(s.misses,0) AS misses
+        FROM {db}.match_players AS p INNER JOIN {db}.matches AS m ON m.match_id=p.match_id
+        LEFT JOIN {db}.heroes AS h ON h.id=p.hero_id
+        LEFT JOIN (SELECT match_id, argMax(player_damage,snapshot_time_s) AS damage,
+            argMax(shots_hit,snapshot_time_s) AS hits, argMax(shots_missed,snapshot_time_s) AS misses
+            FROM {db}.match_player_stats WHERE account_id={account} GROUP BY match_id) AS s
+            ON s.match_id=p.match_id
+        WHERE p.account_id={account} AND m.duration_s>0 AND m.start_time>0
+            AND p.team IN (0,1) AND m.winning_team IN (0,1)
+        ORDER BY m.start_time DESC, p.match_id DESC LIMIT 1 BY p.match_id SETTINGS max_threads = 1",db=api.database);
+    let rows = query_rows(api, &sql).await?;
+    if rows.is_empty() {
+        return Err(api_error(StatusCode::NOT_FOUND, "no matches"));
+    }
+    let impact = query_player_impact_scores(api, account, None).await?;
+    let mut games = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut game: Game = serde_json::from_value(row)
+            .map_err(|_| api_error(StatusCode::BAD_GATEWAY, "invalid history"))?;
+        game.impact = impact.get(&game.id).copied();
+        games.push(game);
+    }
+    Ok(Json(History {
+        account,
+        name,
+        games,
+    }))
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct PlayerQuery {
     last: Option<u32>,
@@ -120,7 +196,7 @@ async fn query_player_impact_scores(
         "WITH target_matches AS (SELECT match_rows.match_id, match_rows.start_time, match_rows.duration_s FROM {db}.matches AS match_rows INNER JOIN {db}.match_players AS target ON target.match_id = match_rows.match_id WHERE target.account_id = {account_id} GROUP BY match_rows.match_id, match_rows.start_time, match_rows.duration_s ORDER BY match_rows.start_time DESC, match_rows.match_id DESC {limit}), latest_stats AS (SELECT stats.match_id, stats.player_slot, argMax(ifNull(stats.player_damage, 0), stats.snapshot_time_s) AS hero_damage, argMax(ifNull(stats.player_healing, 0), stats.snapshot_time_s) AS healing, argMax(ifNull(stats.damage_mitigated, 0), stats.snapshot_time_s) AS damage_mitigated FROM {db}.match_player_stats AS stats WHERE stats.match_id IN (SELECT match_id FROM target_matches) GROUP BY stats.match_id, stats.player_slot) SELECT target_matches.match_id, target_matches.duration_s, players.account_id, players.player_slot, players.kills, players.deaths, players.assists, players.net_worth AS souls, players.last_hits, players.denies, ifNull(latest_stats.hero_damage, 0) AS hero_damage, ifNull(latest_stats.healing, 0) AS healing, ifNull(latest_stats.damage_mitigated, 0) AS damage_mitigated FROM target_matches INNER JOIN {db}.match_players AS players ON players.match_id = target_matches.match_id LEFT JOIN latest_stats ON latest_stats.match_id = players.match_id AND latest_stats.player_slot = players.player_slot ORDER BY target_matches.start_time DESC, target_matches.match_id DESC, players.player_slot",
         db = state.database,
     );
-    let rows = query_rows(state, &sql).await?;
+    let rows = query_rows(state, &format!("{sql} SETTINGS max_threads = 1")).await?;
     let mut grouped: BTreeMap<u64, (u32, Vec<ImpactMetrics>, Vec<u32>)> = BTreeMap::new();
     for row in rows {
         let (Some(match_id), Some(slot)) = (
