@@ -39,6 +39,7 @@ use tracing::info;
 mod worker_status;
 
 const DEFAULT_BIND: &str = "0.0.0.0:8080";
+const SESSION_GAP_SECONDS: u32 = 2 * 60 * 60;
 const DEFAULT_SPOOL: &str = "data/salts.jsonl";
 const DEFAULT_CREDENTIALS: &str = "data/collectors.json";
 #[derive(Clone)]

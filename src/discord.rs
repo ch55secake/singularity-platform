@@ -39,6 +39,7 @@ use crate::read_api::records::BySlot;
 
 mod health;
 mod panels;
+mod recaps;
 mod tracking;
 
 const DEFAULT_API_URL: &str = "http://127.0.0.1:8080/api";
@@ -196,6 +197,8 @@ struct StateFile {
     processed_matches: Option<BTreeMap<u64, u32>>,
     #[serde(default)]
     session: Session,
+    #[serde(default)]
+    recaps: recaps::Recaps,
     version: u32,
     initialized: bool,
     last_start_time: u32,
@@ -1429,7 +1432,7 @@ impl Service {
         // Matches our collectors reported live get a post even without
         // configured members, naming the linked players who were in them.
         if events.is_empty() {
-            return Ok(());
+            return self.post_finished_session(&http).await;
         }
         let reported = self
             .api
@@ -1494,12 +1497,13 @@ impl Service {
                 self.publish_result(&http, existing, post).await?;
                 state = self.state.lock().await;
                 state.file.forget_message(event.match_id);
+                state.file.recaps.record(&detail, &friends, late);
                 state.file.session = session;
             }
             state.file.remember_processed(&event, cutoff);
             state.save().await?;
         }
-        Ok(())
+        self.post_finished_session(&http).await
     }
 
     async fn publish_result(
@@ -1685,7 +1689,7 @@ struct Session {
 
 impl Session {
     fn active_at(self, time: u64) -> bool {
-        self.end != 0 && time < self.end + 2 * 3600
+        self.end != 0 && time < self.end + u64::from(crate::SESSION_GAP_SECONDS)
     }
 
     fn with_match(self, detail: &ApiMatchDetail, friends: &Friends) -> Self {
@@ -2108,6 +2112,7 @@ fn empty_state() -> StateFile {
     StateFile {
         processed_matches: None,
         session: Session::default(),
+        recaps: recaps::Recaps::default(),
         version: 1,
         initialized: false,
         last_start_time: 0,
@@ -2183,7 +2188,7 @@ mod tests {
         }
     }
 
-    fn sample_match() -> ApiMatchDetail {
+    pub(super) fn sample_match() -> ApiMatchDetail {
         ApiMatchDetail {
             start_time: 1000,
             uuid: "abc".into(),
