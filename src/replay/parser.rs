@@ -15,7 +15,7 @@ use haste::{
 };
 use serde::Serialize;
 
-pub(super) const PARSER_VERSION: &str = "haste-0.0.0-player-position-resources-v3";
+pub(super) const PARSER_VERSION: &str = "haste-0.0.0-player-position-resources-v4";
 pub(super) const MODEL_VERSION: u64 = 3;
 const POSITION_SAMPLE_TICKS: i32 = 60;
 
@@ -411,6 +411,21 @@ impl Visitor for ReplayVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs SINGULARITY_REPLAY_DEMO pointing to a full match with both resource kinds"]
+    fn full_match_resources() {
+        let path = std::env::var("SINGULARITY_REPLAY_DEMO").unwrap();
+        let model = parse_replay(1, Path::new(&path), MODEL_VERSION).unwrap();
+        let mut counts = std::collections::BTreeMap::new();
+        for row in &model.resources {
+            *counts.entry(row.resource_kind.as_str()).or_insert(0usize) += 1;
+        }
+        println!("positions={} resources={counts:?}", model.positions.len());
+        assert!(!model.positions.is_empty());
+        assert!(counts.contains_key("neutral"));
+        assert!(counts.contains_key("sinner"));
+    }
 
     #[test]
     fn resource_transitions_only_emit_presence_changes() {
