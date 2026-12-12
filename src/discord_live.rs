@@ -59,6 +59,14 @@ pub(crate) struct ActiveMatch {
     pub(crate) players: Vec<ActivePlayer>,
 }
 
+impl ActiveMatch {
+    pub(crate) fn has_teams(&self) -> bool {
+        [0, 1]
+            .into_iter()
+            .all(|team| self.players.iter().any(|p| p.team == Some(team)))
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ActivePlayer {
     #[serde(default)]

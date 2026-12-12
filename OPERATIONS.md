@@ -247,23 +247,26 @@ history (`/v1/players/hero-stats`), and W-L over their last 20 matches. A
 `🔗 stack A` tag marks teammates who were on the same team in at least 2 of
 their last 30 games, which in practice means they queue together. For a
 collector-reported match the bot posts "Match found" as soon as the report
-arrives and fills in the teams when the live broadcast opens. Each match is posted once; the last 200 posted
+arrives and fills in the teams from the first available source. Each match is posted once; the last 200 posted
 match IDs are kept in the bot state file as `live_posted`.
 
 Live matches come from two places:
 
 - **Collector reports.** The collector follows the game's console log
   (Deadlock launched with `-condebug`) and sends `POST /ingest/live` with the
-  match ID when a match starts and ends. The bot polls `GET /live` every 20
+  match ID when a match starts and ends. The bot polls `GET /live` every 5
   seconds and, for a match that started in the last 40 minutes, reads the
   players from the match's live broadcast with the community API's
   `/v1/matches/demo/live/query`. The broadcast usually appears a few minutes
   into the match. The bot spaces broadcast queries at least 10 minutes apart
   per process, honors the API's `Retry-After` response, and keeps a failed
   "Match found" post pending for another attempt while the match is still live.
-  If the lookup fails, it also tries the watch-tab feed.
 - **The watch-tab feed.** The community API's active-match feed mirrors the
   in-game watch tab, which only lists about the top 200 matches being played.
+  The bot checks it when a placeholder is posted or resumed, then at the
+  configured live polling interval, including during broadcast retries. A
+  matching lobby with both teams can fill the existing message independently
+  of the broadcast. Ended or expired matches stop waiting for both sources.
 
 Every match a collector reported also gets the after-match summary, naming the
 linked Discord users who played it, even without configured members.
