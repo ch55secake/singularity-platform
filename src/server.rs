@@ -26,6 +26,12 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/live/status", get(live::status))
         .route("/live/{id}/scout", post(live::publish_scout))
         .route("/live/history", post(read_api::players::history))
+        .route("/live/choices", get(read_api::players::choices))
+        .route("/live/{id}/adjacent", get(read_api::adjacent))
+        .route(
+            "/live/{id}/rematches",
+            post(read_api::encounters::rematches),
+        )
         .route("/live/encounters", post(read_api::encounters::lookup))
         .route("/live/{id}/refresh", post(live::refresh))
         .route("/live/{id}/records", get(read_api::records::lookup))

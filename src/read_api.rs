@@ -30,7 +30,7 @@ pub(crate) use lane_pairings::get_lane_pairings;
 pub(crate) use lane_stats::get_lane_stats;
 pub(crate) use match_context::{get_deaths, get_positions};
 pub(crate) use match_detail::get_match;
-pub(crate) use matches::{list_matches, list_processed_events};
+pub(crate) use matches::{adjacent, list_matches, list_processed_events};
 use matches::{load_core, match_selector};
 pub(crate) use players::{get_player, get_player_by_name};
 pub(crate) use resource_reparse::{get_resource_reparse_status, request_resource_reparse};

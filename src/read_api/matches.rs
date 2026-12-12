@@ -67,6 +67,26 @@ pub(super) struct CoreMatch {
     pub(super) players: Vec<CorePlayer>,
 }
 
+pub(crate) async fn adjacent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<[Option<u64>; 2]>, (StatusCode, Json<ErrorBody>)> {
+    let api = &state.read_api;
+    authorize(&headers, api)?;
+    let selector = match_selector(&id)?;
+    let sql=format!("WITH (SELECT tuple(m.start_time,m.match_id) FROM {db}.matches AS m WHERE {selector} LIMIT 1) AS anchor
+        SELECT argMaxIf(match_id,(start_time,match_id),(start_time,match_id)<anchor) AS older,
+               argMinIf(match_id,(start_time,match_id),(start_time,match_id)>anchor) AS newer
+        FROM {db}.matches",db=api.database);
+    let rows = super::query_rows(api, &sql).await?;
+    Ok(Json(["older", "newer"].map(|key| {
+        rows.first()
+            .and_then(|r| number_u64(r, key))
+            .filter(|id| *id != 0)
+    })))
+}
+
 pub(crate) async fn list_matches(
     State(state): State<AppState>,
     headers: HeaderMap,

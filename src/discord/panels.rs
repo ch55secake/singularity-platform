@@ -63,6 +63,12 @@ pub(super) fn buttons(uuid: &str, web: &str) -> Vec<CreateActionRow> {
             CreateButton::new_link(url).label("Website"),
             button("replay", "Replay"),
         ]),
+        CreateActionRow::Buttons(vec![
+            button("previous", "← Previous"),
+            button("next", "Next →"),
+            button("personal", "My performance"),
+            button("rematches", "Rematch history"),
+        ]),
     ]
 }
 
@@ -91,7 +97,13 @@ pub(super) async fn handle(
         }
         _ => return Ok(()),
     };
-    let response = match render(&service.api, panel, uuid, slot, &service.state).await {
+    let result = match panel {
+        "previous" | "next" => adjacent(service, uuid, panel == "next").await,
+        "personal" => personal(service, uuid, click.user.id).await,
+        "rematches" => rematches(service, uuid).await,
+        _ => render(&service.api, panel, uuid, slot, &service.state).await,
+    };
+    let response = match result {
         Ok(response) => response,
         Err(error) => {
             tracing::warn!(%error, panel, "Match panel unavailable");
@@ -102,6 +114,144 @@ pub(super) async fn handle(
     };
     click.edit_response(http, response).await?;
     Ok(())
+}
+
+async fn adjacent(
+    service: &super::Service,
+    uuid: &str,
+    newer: bool,
+) -> Result<EditInteractionResponse, ApiError> {
+    let api = &service.api;
+    let ids: [Option<u64>; 2] = api
+        .get_url(format!(
+            "{}/live/{}/adjacent",
+            api.root(),
+            super::identifier_segment(uuid)
+        ))
+        .await?;
+    let response = EditInteractionResponse::new();
+    let Some(id) = ids[usize::from(newer)] else {
+        return Ok(response.content(if newer {
+            "This is the newest tracked match."
+        } else {
+            "This is the oldest tracked match."
+        }));
+    };
+    let detail = api.get_match(&id.to_string()).await?;
+    let post = service.lookup_post(&detail).await;
+    Ok(response
+        .content(format!(
+            "**Match {id}** · <t:{}:R>\n{}",
+            detail.start_time, post.content
+        ))
+        .embeds(post.embeds)
+        .components(post.components))
+}
+
+async fn personal(
+    service: &super::Service,
+    uuid: &str,
+    user: serenity::all::UserId,
+) -> Result<EditInteractionResponse, ApiError> {
+    let response = EditInteractionResponse::new();
+    let Ok(id) = service.linked_account(user).await else {
+        return Ok(
+            response.content("Use `/link` first to compare a match with your earlier games.")
+        );
+    };
+    let account = id.to_string();
+    let (detail, history) = tokio::try_join!(
+        service.api.get_match(uuid),
+        super::performance::history(service, &account)
+    )?;
+    let Some(index) = history.games.iter().position(|g| g.id == detail.match_id) else {
+        return Ok(response.content("Your linked account didn’t play this match."));
+    };
+    let game = &history.games[index];
+    let earlier = &history.games[index + 1..];
+    let recent = &earlier[..earlier.len().min(20)];
+    let mut embed = CreateEmbed::new()
+        .title(format!(
+            "Your {} · {}",
+            safe_embed_text(&game.hero, 40),
+            detail.match_id
+        ))
+        .description(format!(
+            "**{} / {} / {}** K/D/A · {} souls",
+            game.kills, game.deaths, game.assists, game.souls
+        ))
+        .field(
+            "This match",
+            super::performance::summary(std::slice::from_ref(game)),
+            true,
+        )
+        .field(
+            format!("Previous {} games", recent.len()),
+            super::performance::summary(recent),
+            true,
+        )
+        .colour(0x5865F2);
+    let same: Vec<_> = earlier
+        .iter()
+        .filter(|g| g.hero == game.hero)
+        .filter_map(|g| g.impact)
+        .collect();
+    if let Some(score) = game.impact
+        && !same.is_empty()
+    {
+        let avg = same.iter().sum::<f64>() / same.len() as f64;
+        embed = embed.field(
+            "Against your hero average",
+            format!(
+                "{:+.2} impact vs {avg:.2} across {} earlier games",
+                score - avg,
+                same.len()
+            ),
+            false,
+        );
+    }
+    Ok(response.embed(embed))
+}
+
+async fn rematches(
+    service: &super::Service,
+    uuid: &str,
+) -> Result<EditInteractionResponse, ApiError> {
+    let api = &service.api;
+    let detail = api.get_match(uuid).await?;
+    let friends: Vec<_> = super::Service::linked_accounts(&*service.state.lock().await)
+        .into_keys()
+        .collect();
+    let req = api
+        .http
+        .post(format!("{}/live/{}/rematches", api.root(), detail.match_id))
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&friends).expect("account list serializes"));
+    let records: crate::read_api::encounters::Records = api.request(req).await?;
+    let mut lines = vec![];
+    for player in &detail.players {
+        if let Some(r) = records.get(&player.slot) {
+            lines.push(format!(
+                "**{}** · <t:{}:R> as {}\nAgainst · {}W {}L  /  Together · {}W {}L",
+                name(player),
+                r.last_seen,
+                safe_embed_text(&r.hero, 40),
+                r.wins_against,
+                r.against - r.wins_against,
+                r.wins_together,
+                r.together - r.wins_together
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines.push("No earlier encounters found for a single group team.".into());
+    }
+    Ok(EditInteractionResponse::new().embed(
+        CreateEmbed::new()
+            .title(format!("Rematch history · {}", detail.match_id))
+            .description(lines.join("\n\n"))
+            .colour(0x5865F2),
+    ))
 }
 
 async fn render(
