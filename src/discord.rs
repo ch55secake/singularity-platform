@@ -316,11 +316,24 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let live_task = tokio::spawn(async move { poll_live_matches(live_service).await });
     let reported_service = Arc::clone(&service);
     let reported_task = tokio::spawn(async move { poll_reported_matches(reported_service).await });
+    let weekly_service = Arc::clone(&service);
+    let weekly_task = tokio::spawn(async move {
+        loop {
+            match weekly_service.seed_weekly().await {
+                Ok(()) => break,
+                Err(error) => {
+                    warn!(%error, "Could not load weekly history; retrying in five minutes")
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    });
     let health_task = tokio::spawn(health::monitor(service));
     let result = client.start().await;
     poll_task.abort();
     live_task.abort();
     reported_task.abort();
+    weekly_task.abort();
     health_task.abort();
     result?;
     Ok(())
@@ -434,6 +447,20 @@ impl ApiClient {
             "events/matches?limit=100&after_start_time={after_start_time}&after_match_id={after_match_id}"
         ))
         .await
+    }
+
+    async fn events_after(&self, mut after: (u32, u64)) -> Result<Vec<ApiMatchEvent>, ApiError> {
+        let mut events = Vec::new();
+        loop {
+            let page = self.list_events(after.0, after.1).await?;
+            let full = page.len() == EVENT_PAGE_LIMIT;
+            events.extend(page);
+            if !full {
+                return Ok(events);
+            }
+            let last = events.last().expect("full event page");
+            after = (last.start_time, last.match_id);
+        }
     }
 
     /// The live report list sits at the platform root, outside `/api`, so the
@@ -1415,18 +1442,7 @@ impl Service {
         };
         // The events API orders by game start, not ingestion time. A recovered
         // result can land behind the cursor after a newer game has posted.
-        let mut after = cursor.min((cutoff, 0));
-        let mut events = Vec::new();
-        loop {
-            let page = self.api.list_events(after.0, after.1).await?;
-            let full = page.len() == EVENT_PAGE_LIMIT;
-            events.extend(page);
-            if !full {
-                break;
-            }
-            let last = events.last().expect("full event page");
-            after = (last.start_time, last.match_id);
-        }
+        let mut events = self.api.events_after(cursor.min((cutoff, 0))).await?;
         {
             let mut state = self.state.lock().await;
             if state.file.processed_matches.is_none() {

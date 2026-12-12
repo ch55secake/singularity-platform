@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serenity::all::{CreateAllowedMentions, CreateEmbed, CreateMessage, Http, Nonce};
@@ -25,10 +25,14 @@ pub(super) struct Recaps {
     weeks: BTreeMap<u64, Summary>,
     #[serde(default)]
     posted_week: u64,
+    #[serde(default)]
+    seeded: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Summary {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    weekly_ids: BTreeSet<u64>,
     first_id: u64,
     start: u64,
     end: u64,
@@ -63,14 +67,7 @@ impl Recaps {
             return;
         };
         let start = u64::from(detail.start_time);
-        let end = week_end(start + u64::from(detail.duration_s));
-        self.weeks
-            .entry(end)
-            .or_default()
-            .add(detail, friends, won, records);
-        while self.weeks.len() > 3 {
-            self.weeks.pop_first();
-        }
+        self.record_week(detail, friends, won, records);
         if !late && self.pending.back().is_none_or(|s| start >= s.end + GAP) {
             self.pending.push_back(Summary {
                 first_id: detail.match_id,
@@ -88,6 +85,23 @@ impl Recaps {
             return;
         };
         summary.add(detail, friends, won, records);
+    }
+
+    fn record_week(
+        &mut self,
+        detail: &ApiMatchDetail,
+        friends: &Friends,
+        won: bool,
+        records: &super::BySlot,
+    ) {
+        let end = week_end(u64::from(detail.start_time) + u64::from(detail.duration_s));
+        let summary = self.weeks.entry(end).or_default();
+        if summary.weekly_ids.insert(detail.match_id) {
+            summary.add(detail, friends, won, records);
+        }
+        while self.weeks.len() > 3 {
+            self.weeks.pop_first();
+        }
     }
 
     pub(super) fn weekly(&self, now: u64, previous: bool) -> Option<CreateEmbed> {
@@ -141,7 +155,7 @@ impl Recaps {
 
     fn weekly_post(&self, now: u64) -> Option<(u64, CreateMessage)> {
         let end = week_end(now) - WEEK;
-        if end <= self.posted_week || now - end >= TRACKED_WINDOW_SECONDS {
+        if !self.seeded || end <= self.posted_week || now - end >= TRACKED_WINDOW_SECONDS {
             return None;
         }
         let embed = self.weekly(now, true)?;
@@ -260,6 +274,57 @@ impl Summary {
 }
 
 impl Service {
+    // On upgrade, include games already played this week and the preceding week.
+    // No cursor updates, session changes or historical match announcements.
+    pub(super) async fn seed_weekly(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.state.lock().await.file.recaps.seeded {
+            return Ok(());
+        }
+        let since = week_end(now_seconds()) - 2 * WEEK;
+        let events = self
+            .api
+            .events_after(((since - 4 * 3600) as u32, 0))
+            .await?;
+        for event in events {
+            if self
+                .state
+                .lock()
+                .await
+                .file
+                .recaps
+                .weeks
+                .values()
+                .any(|week| week.weekly_ids.contains(&event.match_id))
+            {
+                continue;
+            }
+            let detail = self.api.get_match(&event.uuid).await?;
+            if u64::from(detail.start_time) + u64::from(detail.duration_s) < since {
+                continue;
+            }
+            let friends = self
+                .state
+                .lock()
+                .await
+                .file
+                .live_friends
+                .get(&detail.match_id)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(won) = group_win(&detail, &friends) {
+                let records = self.api.records(detail.match_id).await;
+                let mut state = self.state.lock().await;
+                state
+                    .file
+                    .recaps
+                    .record_week(&detail, &friends, won, &records);
+            }
+        }
+        let mut state = self.state.lock().await;
+        state.file.recaps.seeded = true;
+        state.save().await
+    }
+
     pub(super) async fn post_finished_session(
         &self,
         http: &Http,
@@ -340,6 +405,20 @@ mod tests {
     }
 
     #[test]
+    fn weekly_history_and_live_results_do_not_double_count_or_reopen_sessions() {
+        let mut recaps = Recaps::default();
+        let mut game = sample_match();
+        game.start_time = (100 * WEEK) as u32;
+        let friends = [("Haze".into(), "Max".into())];
+        recaps.record_week(&game, &friends, true, &Default::default());
+        assert!(recaps.pending.is_empty());
+        recaps.record(&game, &friends, false, &Default::default());
+        let summary = recaps.weeks.values().next().unwrap();
+        assert_eq!((summary.wins, summary.players["Max"].games), (1, 1));
+        assert_eq!(recaps.pending.len(), 1);
+    }
+
+    #[test]
     fn weekly_post_follows_the_sunday_boundary_and_survives_restart() {
         let mut recaps = Recaps::default();
         let mut game = sample_match();
@@ -348,6 +427,8 @@ mod tests {
         let friends = [("Haze".into(), "Max".into())];
         recaps.record(&game, &friends, false, &Default::default());
         assert!(recaps.weekly_post(sunday - 1).is_none());
+        assert!(recaps.weekly_post(sunday).is_none());
+        recaps.seeded = true;
         assert_eq!(recaps.weekly_post(sunday).unwrap().0, sunday);
         recaps.posted_week = sunday;
         let restored: Recaps =

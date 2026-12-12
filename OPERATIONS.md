@@ -300,7 +300,8 @@ without an end, or two hours after a reported end while results are pending.
 Recovered games can contribute to an open recap but never reopen a sent one.
 
 Weekly recaps run on Sunday at 20:00 UTC. Games are assigned by finish time
-and collected from deployment onward. `/weekly` shows progress privately;
+and the first launch includes recorded games from this week and the last.
+`/weekly` shows progress privately;
 `/weekly period:previous` includes late results without repeating a public
 post. Rankings use total impact, with games, kills, economy and record counts.
 Empty weeks are skipped. The bot catches up for 24 hours after a restart.
