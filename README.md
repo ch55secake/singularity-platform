@@ -142,4 +142,10 @@ provides `/link`, `/last`, `/match`, `/stats`, and `/leaderboard`. Apply
 `schema/005_match_events.sql` so the parser can publish the notification
 cursor.
 
+Post-match notifications, `/last`, and `/match` include private Discord views
+for builds, lane snapshots, team stats, awards, and accuracy. Select a player
+in Builds to switch purchase histories. Only the Website button requires
+access to the configured web address. Buttons on existing interactive posts
+continue to work after restarts while match details are retained.
+
 See [`SPEC.md`](SPEC.md) for the service contract.

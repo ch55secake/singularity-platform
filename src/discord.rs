@@ -34,6 +34,8 @@ use crate::discord_format::{TEAM_COLOURS, safe_embed_text};
 use crate::discord_live::{BROADCAST_LOOKUP_INTERVAL, LiveScout, TEAM_NAMES, live_heading};
 use crate::live::CANCELLED_WITHIN_SECONDS;
 
+mod panels;
+
 const DEFAULT_API_URL: &str = "http://127.0.0.1:8080/api";
 const DEFAULT_WEB_URL: &str = "http://127.0.0.1";
 const DEFAULT_POLL_SECONDS: u64 = 60;
@@ -107,6 +109,11 @@ struct ApiMatchDetail {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ApiDetailPlayer {
+    slot: u32,
+    assigned_lane: Option<u32>,
+    souls: u32,
+    healing: u32,
+    build: Vec<panels::Purchase>,
     team: i32,
     member: Option<ApiMember>,
     hero: ApiHero,
@@ -119,6 +126,8 @@ struct ApiDetailPlayer {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ApiAim {
+    hero_hits: u32,
+    hero_crits: u32,
     shots_hit: u32,
     shots_missed: u32,
 }
@@ -221,6 +230,7 @@ enum ReportedPostResult {
 /// Message text plus embeds.
 #[derive(Debug, Clone)]
 struct Post {
+    components: Vec<serenity::all::CreateActionRow>,
     content: String,
     embeds: Vec<CreateEmbed>,
 }
@@ -739,6 +749,12 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, context: Context, interaction: Interaction) {
+        if let Interaction::Component(component) = interaction {
+            if let Err(error) = panels::handle(&self.service.api, &context.http, &component).await {
+                warn!(%error, "Discord match panel failed");
+            }
+            return;
+        }
         let Interaction::Command(command) = interaction else {
             return;
         };
@@ -755,7 +771,8 @@ impl EventHandler for Handler {
             Reply::Embed(embed) => EditInteractionResponse::new().embed(*embed),
             Reply::Post(post) => EditInteractionResponse::new()
                 .content(post.content)
-                .embeds(post.embeds),
+                .embeds(post.embeds)
+                .components(post.components),
         };
         if let Err(error) = command.edit_response(&context.http, response).await {
             warn!(%error, "Discord interaction response failed");
@@ -1247,6 +1264,7 @@ impl Service {
                 let post = self.match_post(&detail, &played_by, &friends);
                 let message = CreateMessage::new()
                     .content(post.content)
+                    .components(post.components)
                     .embeds(post.embeds)
                     .allowed_mentions(CreateAllowedMentions::new());
                 self.service_send_message(&http, message).await?;
@@ -1335,25 +1353,18 @@ fn match_post(
     } else {
         "❌ **Defeat**"
     };
-    let mut details = Vec::new();
+    let mut content = format!(
+        "{result} · **{}** · {}",
+        detail.mode,
+        format_duration(detail.duration_s)
+    );
     if !played_by.is_empty() {
         let users = played_by
             .iter()
             .map(|user| format!("<@{user}>"))
             .collect::<Vec<_>>();
-        details.push(format!("👥 {}", users.join(", ")));
+        content.push_str(&format!("\n👥 {}", users.join(", ")));
     }
-    details.push(format!(
-        "[View full match](<{}/m/{}>)",
-        web_url.trim_end_matches('/'),
-        detail.uuid
-    ));
-    let content = format!(
-        "{result} · **{}** · {}\n{}",
-        detail.mode,
-        format_duration(detail.duration_s),
-        details.join(" · ")
-    );
 
     let top_damage = detail
         .players
@@ -1429,7 +1440,11 @@ fn match_post(
         }
         None => embeds,
     };
-    Post { content, embeds }
+    Post {
+        content,
+        embeds,
+        components: panels::buttons(&detail.uuid, web_url),
+    }
 }
 
 /// 47104 -> "47.1k".
@@ -1670,6 +1685,11 @@ mod tests {
 
     fn detail_player(team: i32, hero: &str, damage: u32) -> ApiDetailPlayer {
         ApiDetailPlayer {
+            slot: 1,
+            assigned_lane: None,
+            souls: 10000,
+            healing: 0,
+            build: vec![],
             team,
             member: None,
             hero: ApiHero { name: hero.into() },
@@ -1678,6 +1698,8 @@ mod tests {
             assists: 9,
             hero_damage: damage,
             aim: ApiAim {
+                hero_hits: 20,
+                hero_crits: 2,
                 shots_hit: 30,
                 shots_missed: 70,
             },
@@ -1702,10 +1724,10 @@ mod tests {
 
         let post = match_post(&detail, &[5], &friends, "http://rake/");
 
-        assert_eq!(
-            post.content,
-            "❌ **Defeat** · **6v6** · 31:50\n👥 <@5> · [View full match](<http://rake/m/abc>)"
-        );
+        assert_eq!(post.content, "❌ **Defeat** · **6v6** · 31:50\n👥 <@5>");
+        let rows = serde_json::to_value(&post.components).unwrap();
+        assert_eq!(rows[1]["components"][0]["url"], "http://rake/m/abc");
+        assert_eq!(rows[0]["components"][0]["custom_id"], "match:builds:abc");
         let embeds = serde_json::to_value(&post.embeds).unwrap();
         assert_eq!(embeds[0]["title"], "🔵 Archmother");
         assert_eq!(embeds[1]["title"], "🟠 Hidden King · Victory 🏆");
