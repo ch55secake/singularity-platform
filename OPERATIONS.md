@@ -299,6 +299,13 @@ started before the cutoff holds the recap for up to four hours from start
 without an end, or two hours after a reported end while results are pending.
 Recovered games can contribute to an open recap but never reopen a sent one.
 
+Weekly recaps run on Sunday at 20:00 UTC. Games are assigned by finish time
+and the first launch includes recorded games from this week and the last.
+`/weekly` shows progress privately;
+`/weekly period:previous` includes late results without repeating a public
+post. Rankings use total impact, with games, kills, economy and record counts.
+Empty weeks are skipped. The bot catches up for 24 hours after a restart.
+
 Friend recaps compare kills, assists, hero damage, healing and souls with
 earlier processed games in the same game and match mode. A personal best
 requires ten prior samples for that stat, a hero best five on that hero.
