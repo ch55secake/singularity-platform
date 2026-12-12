@@ -41,6 +41,7 @@ mod health;
 mod panels;
 mod performance;
 mod recaps;
+mod replay_insights;
 mod scorecard;
 mod tracking;
 
@@ -109,6 +110,8 @@ struct ApiLiveMatch {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ApiMatchDetail {
+    #[serde(flatten)]
+    replay: replay_insights::Replay,
     uuid: String,
     start_time: u32,
     match_id: u64,
@@ -2219,6 +2222,7 @@ mod tests {
 
     pub(super) fn sample_match() -> ApiMatchDetail {
         ApiMatchDetail {
+            replay: replay_insights::Replay::default(),
             start_time: 1000,
             uuid: "abc".into(),
             match_id: 7,

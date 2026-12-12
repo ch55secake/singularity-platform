@@ -13,8 +13,14 @@ use tokio::{sync::Semaphore, task::JoinSet};
 
 #[derive(Debug, Default, Clone, Deserialize)]
 pub(super) struct Timeline {
-    t: Vec<u32>,
-    souls: Vec<u32>,
+    pub(super) t: Vec<u32>,
+    pub(super) souls: Vec<u32>,
+    #[serde(default)]
+    pub(super) jungle: Option<u32>,
+    #[serde(default)]
+    pub(super) neutrals: Option<u32>,
+    #[serde(default)]
+    pub(super) death_loss: Option<u32>,
 }
 
 static RENDERS: Semaphore = Semaphore::const_new(2);
@@ -156,29 +162,17 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
         }
         y += 16;
     }
-    let mut samples = BTreeMap::new();
-    for p in &detail.players {
-        for (&t, &souls) in p.timeline.t.iter().zip(&p.timeline.souls) {
-            let (count, lead) = samples.entry(t).or_insert((0, 0i64));
-            *count += 1;
-            *lead += if p.team == 0 {
-                i64::from(souls)
-            } else {
-                -i64::from(souls)
-            };
-        }
-    }
-    samples.retain(|_, (n, _)| *n == detail.players.len());
+    let samples = soul_leads(detail);
     if !samples.is_empty() {
         let peak = samples
             .values()
-            .map(|(_, lead)| lead.abs())
+            .map(|lead| lead.abs())
             .max()
             .unwrap_or(0)
             .max(1);
         write!(svg,r##"<text x="40" y="936" fill="#bfcee6" font-size="16">SOUL LEAD  /  PEAK {peak}</text><text x="1270" y="936" text-anchor="end" font-size="16"><tspan fill="{}">▲ {}</tspan>   /   <tspan fill="{}">▼ {}</tspan></text><path d="M40 1016 H1280" stroke="#50617a"/>"##,COLORS[0],TEAM_NAMES[0],COLORS[1],TEAM_NAMES[1]).unwrap();
         let mut last_label = 0;
-        for (t, (_, lead)) in samples {
+        for (t, lead) in samples {
             let x = 40 + 1210 * u64::from(t) / u64::from(detail.duration_s.max(1));
             if x >= last_label + 80 {
                 write!(svg,r##"<text x="{x}" y="1104" font-size="15" fill="#98a8c3" text-anchor="middle">{}</text>"##,format_duration(t)).unwrap();
@@ -195,6 +189,25 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
         }
     }
     (svg, images)
+}
+
+pub(super) fn soul_leads(detail: &ApiMatchDetail) -> BTreeMap<u32, i64> {
+    let mut samples = BTreeMap::new();
+    for p in &detail.players {
+        for (&t, &souls) in p.timeline.t.iter().zip(&p.timeline.souls) {
+            let (count, lead) = samples.entry(t).or_insert((0, 0i64));
+            *count += 1;
+            *lead += if p.team == 0 {
+                i64::from(souls)
+            } else {
+                -i64::from(souls)
+            };
+        }
+    }
+    samples
+        .into_iter()
+        .filter_map(|(t, (count, lead))| (count == detail.players.len()).then_some((t, lead)))
+        .collect()
 }
 
 async fn download(client: reqwest::Client, url: String) -> Option<(String, Vec<u8>)> {

@@ -115,6 +115,43 @@ fn history_sql(db: &str, id: u64) -> String {
     )
 }
 
+/// Median first purchase in earlier games on the same hero, mode and queue.
+pub(crate) async fn timings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, slot)): Path<(u64, u32)>,
+) -> Result<Json<HashMap<u32, u32>>, (StatusCode, Json<ErrorBody>)> {
+    let api = &state.read_api;
+    authorize(&headers, api)?;
+    let sql=format!("WITH target AS (
+        SELECT p.account_id AS account, p.hero_id AS hero, m.game_mode AS mode, m.match_mode AS queue, m.start_time AS started
+        FROM {db}.match_players AS p INNER JOIN {db}.matches AS m ON p.match_id=m.match_id
+        WHERE p.match_id={id} AND p.player_slot={slot} AND p.account_id != 0
+    )
+    SELECT item, quantileExact(0.5)(first_buy) AS median_s FROM (
+        SELECT i.item_id AS item, i.match_id AS game, min(i.game_time_s) AS first_buy
+        FROM {db}.match_player_items AS i INNER JOIN {db}.match_players AS p
+            ON p.match_id=i.match_id AND p.player_slot=i.player_slot
+        INNER JOIN target AS t ON t.account=p.account_id AND t.hero=p.hero_id
+        INNER JOIN {db}.matches AS m ON m.match_id=p.match_id
+        WHERE i.item_id != 0 AND m.game_mode=t.mode AND m.match_mode=t.queue
+            AND (m.start_time, m.match_id) < (t.started, {id})
+        GROUP BY item,game
+    ) GROUP BY item HAVING count() >= 3 SETTINGS max_threads = 1",db=api.database);
+    Ok(Json(
+        query_rows(api, &sql)
+            .await?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    super::number_u32(row, "item")?,
+                    super::number_u32(row, "median_s")?,
+                ))
+            })
+            .collect(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,10 +11,12 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Purchase {
+    #[serde(default)]
+    pub(super) id: u32,
     pub(super) kind: String,
     pub(super) name: String,
     pub(super) icon: Option<String>,
-    t: u32,
+    pub(super) t: u32,
     pub(super) sold_t: Option<u32>,
 }
 
@@ -59,6 +61,7 @@ pub(super) fn buttons(uuid: &str, web: &str) -> Vec<CreateActionRow> {
             button("teams", "Team stats"),
             button("aim", "Accuracy"),
             CreateButton::new_link(url).label("Website"),
+            button("replay", "Replay"),
         ]),
     ]
 }
@@ -78,7 +81,7 @@ pub(super) async fn handle(
     };
     // Only the selector lives on a private message. Never edit the shared scoreboard.
     let slot = match (&click.data.kind, panel) {
-        (ComponentInteractionDataKind::StringSelect { values }, "player") => {
+        (ComponentInteractionDataKind::StringSelect { values }, "player" | "replay-player") => {
             click.defer(http).await?;
             values.first().and_then(|value| value.parse::<u32>().ok())
         }
@@ -116,6 +119,17 @@ async fn render(
     }
     let (title, body) =
         match panel {
+            "replay" | "replay-player" => {
+                let friends = state
+                    .lock()
+                    .await
+                    .file
+                    .live_friends
+                    .get(&detail.match_id)
+                    .cloned()
+                    .unwrap_or_default();
+                return Ok(super::replay_insights::render(api, &detail, &friends, slot).await);
+            }
             "card" => {
                 let friends = state
                     .lock()
@@ -175,7 +189,7 @@ async fn render(
     Ok(response.embed(embed))
 }
 
-fn name(player: &ApiDetailPlayer) -> String {
+pub(super) fn name(player: &ApiDetailPlayer) -> String {
     let hero = safe_embed_text(&player.hero.name, 36);
     match &player.member {
         Some(member) => format!("{hero} · {}", safe_embed_text(&member.name, 28)),
@@ -183,12 +197,11 @@ fn name(player: &ApiDetailPlayer) -> String {
     }
 }
 
-fn builds(detail: &ApiMatchDetail, slot: Option<u32>) -> EditInteractionResponse {
-    let selected = detail
-        .players
-        .iter()
-        .find(|p| Some(p.slot) == slot)
-        .unwrap_or(&detail.players[0]);
+pub(super) fn player_menu(
+    detail: &ApiMatchDetail,
+    selected: &ApiDetailPlayer,
+    panel: &str,
+) -> CreateSelectMenu {
     let options = detail
         .players
         .iter()
@@ -204,10 +217,19 @@ fn builds(detail: &ApiMatchDetail, slot: Option<u32>) -> EditInteractionResponse
             .default_selection(p.slot == selected.slot)
         })
         .collect();
-    let menu = CreateSelectMenu::new(
-        format!("match:player:{}", detail.uuid),
+    CreateSelectMenu::new(
+        format!("match:{panel}:{}", detail.uuid),
         CreateSelectMenuKind::String { options },
-    );
+    )
+}
+
+fn builds(detail: &ApiMatchDetail, slot: Option<u32>) -> EditInteractionResponse {
+    let selected = detail
+        .players
+        .iter()
+        .find(|p| Some(p.slot) == slot)
+        .unwrap_or(&detail.players[0]);
+    let menu = player_menu(detail, selected, "player");
     let mut body = String::new();
     for item in selected.build.iter().filter(|item| item.kind == "item") {
         let sale = item
