@@ -154,4 +154,9 @@ in Builds to switch purchase histories. Only the Website button requires
 access to the configured web address. Buttons on existing interactive posts
 continue to work after restarts while match details are retained.
 
+In the configured Discord channel, `/live`, `/scout`, `/tracking`, `/status`,
+`/recent [page]` and `/refresh match_id` reply privately. `/scout` reuses
+existing cards or links to the lobby. `/refresh` requests a retry for an
+ended, tracked game with missing data and respects shared API cooldowns.
+
 See [`SPEC.md`](SPEC.md) for the service contract.

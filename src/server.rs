@@ -22,6 +22,8 @@ pub(super) fn router(state: AppState) -> Router {
         // Not under /api: the web app proxies /api to browsers, and this list
         // carries Steam account IDs for the Discord bot.
         .route("/live", get(live::list))
+        .route("/live/status", get(live::status))
+        .route("/live/{id}/refresh", post(live::refresh))
         .route("/matches", get(read_api::list_matches))
         .route("/lane-pairings", get(read_api::get_lane_pairings))
         .route("/sessions", get(read_api::list_sessions))

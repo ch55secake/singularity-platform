@@ -12,12 +12,19 @@ const TICK: Duration = Duration::from_secs(30);
 /// Fetches salts for ended matches until stopped. Off when
 /// SINGULARITY_FETCH_SALTS is 0/false/off.
 pub(crate) async fn fetch_salts(state: AppState) {
-    let enabled = env::var("SINGULARITY_FETCH_SALTS")
-        .map(|value| !matches!(value.trim(), "0" | "false" | "no" | "off"))
-        .unwrap_or(true);
-    if !enabled {
+    if !enabled() {
         return;
     }
+    run(state).await;
+}
+
+pub(super) fn enabled() -> bool {
+    env::var("SINGULARITY_FETCH_SALTS")
+        .map(|value| !matches!(value.trim(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true)
+}
+
+async fn run(state: AppState) {
     let base_url = community_api::configured_base_url();
     let Ok(http) = Client::builder()
         .timeout(Duration::from_secs(30))

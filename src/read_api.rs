@@ -75,6 +75,10 @@ struct Member {
 }
 
 impl ReadApiState {
+    pub(crate) fn requires_token(&self) -> bool {
+        self.token.is_some()
+    }
+
     pub(crate) fn from_env() -> Result<Self, std::io::Error> {
         let timeout = env::var("SINGULARITY_READ_TIMEOUT_SECONDS")
             .unwrap_or_else(|_| DEFAULT_TIMEOUT_SECONDS.to_string())

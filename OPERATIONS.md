@@ -276,6 +276,22 @@ bot sends a new recap. Editing a message does not send a new notification.
 
 ### Collector match reports
 
+The private Discord tracking commands run only in the configured channel.
+`/live` lists recent games with no end report (up to four hours); `/scout`
+reuses the latest available cards and links to lobby messages. `/tracking`
+shows up to ten non-cancelled reports from the last day. `/recent page:2`
+lists the next ten processed results.
+
+`/status` shows the last collector report and successful worker pass times
+from `GET /live/status`. The three `.last-*-pass` files live beside the
+spool. Times indicate completed passes, not that every job succeeded.
+
+`/refresh match_id:123` uses `POST /live/123/refresh` outside the web proxy.
+This requires a configured read token and an existing, non-cancelled end
+report within retention. It shortens per-game backoff in memory without
+bypassing the shared cooldown, making a direct Steam request or reprocessing
+completed matches.
+
 ```text
 POST /ingest/live      {"match_id": 117420947, "event": "started", "account_id": 1003816066}
 GET  /live?since=<unix seconds>
