@@ -27,7 +27,7 @@ pub(crate) async fn fetch_salts(state: AppState) {
         warn!("salt fetcher could not build an HTTP client");
         return;
     };
-    let mut not_before = 0;
+    let mut not_before = state.live.lock().await.not_before;
     let mut ticker = tokio::time::interval(TICK);
     loop {
         ticker.tick().await;
@@ -53,7 +53,6 @@ pub(crate) async fn fetch_salts(state: AppState) {
             }
             Ok(None) => {
                 info!(match_id, "community API has no salts yet; will retry");
-                retry_later(&state, match_id, now).await;
             }
             Err(community_api::RequestError::Busy(wait)) => {
                 warn!(
@@ -61,18 +60,28 @@ pub(crate) async fn fetch_salts(state: AppState) {
                     retry_after_seconds = wait,
                     "community API says Steam is busy; waiting before the next salt request"
                 );
-                not_before = now + wait.max(community_api::MIN_REQUEST_GAP_SECONDS);
-                retry_later(&state, match_id, now).await;
+                not_before =
+                    now_seconds().saturating_add(wait.max(community_api::MIN_REQUEST_GAP_SECONDS));
             }
             Err(community_api::RequestError::Other(error)) => {
                 warn!(match_id, %error, "salt request failed");
-                retry_later(&state, match_id, now).await;
             }
+        }
+        let checkpoint = LogLine {
+            match_id,
+            event: LiveEvent::SaltLookup { not_before },
+            account_id: None,
+            at: now,
+        };
+        let mut live = state.live.lock().await;
+        if let Err(error) = live.record(checkpoint.clone()).await {
+            warn!(match_id, %error, "could not persist salt lookup cooldown");
+            live.apply(&checkpoint);
         }
     }
 }
 
-/// The oldest due match, after marking matches the collectors already sent.
+/// Prioritize recent games after marking matches the collectors already sent.
 async fn next_match(state: &AppState, now: u64) -> Option<u64> {
     let have_salts = {
         let seen = state.seen.lock().await;
@@ -101,11 +110,7 @@ async fn next_match(state: &AppState, now: u64) -> Option<u64> {
             warn!(match_id, %error, "could not record stored salts");
         }
     }
-    live.matches
-        .values()
-        .filter(|live| live.wants_salts(now))
-        .min_by_key(|live| live.salts_due_at())
-        .map(|live| live.match_id)
+    live.next_due(now)
 }
 
 async fn mark_stored(state: &AppState, match_id: u64) {
@@ -126,14 +131,7 @@ async fn mark_stored(state: &AppState, match_id: u64) {
 }
 
 /// Backs off from 3 minutes to 15 minutes between attempts for one match.
-async fn retry_later(state: &AppState, match_id: u64, now: u64) {
-    if let Some(live) = state.live.lock().await.matches.get_mut(&match_id) {
-        live.attempts += 1;
-        live.next_attempt_at = now + retry_delay(live.attempts);
-    }
-}
-
-fn retry_delay(attempts: u32) -> u64 {
+pub(super) fn retry_delay(attempts: u32) -> u64 {
     (180 * u64::from(attempts)).min(900)
 }
 

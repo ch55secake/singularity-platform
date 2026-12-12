@@ -12,7 +12,7 @@ use tokio::{
 use crate::now_seconds;
 
 use super::{
-    AFTER_END_SECONDS, CANCELLED_WITHIN_SECONDS, GIVE_UP_SECONDS, LiveEvent, RETENTION_SECONDS,
+    AFTER_END_SECONDS, CANCELLED_WITHIN_SECONDS, LiveEvent, RECOVERY_AGE, RETENTION_SECONDS,
     UNCONFIRMED_FALLBACK_SECONDS,
 };
 
@@ -41,6 +41,7 @@ pub(crate) struct LiveMatch {
 }
 
 pub(crate) struct LiveStore {
+    pub(super) not_before: u64,
     path: PathBuf,
     pub(super) matches: BTreeMap<u64, LiveMatch>,
 }
@@ -56,6 +57,15 @@ impl LiveMatch {
             }
             LiveEvent::Ended => self.ended_at = Some(line.at),
             LiveEvent::SaltsStored => self.salts_stored = true,
+            LiveEvent::SaltLookup { .. } => {
+                self.attempts += 1;
+                let delay = if self.recovering(line.at) {
+                    3600
+                } else {
+                    super::worker::retry_delay(self.attempts)
+                };
+                self.next_attempt_at = line.at + delay;
+            }
         }
         if let Some(account_id) = line.account_id {
             self.account_ids.insert(account_id);
@@ -80,10 +90,14 @@ impl LiveMatch {
         }
     }
 
+    fn recovering(&self, now: u64) -> bool {
+        now.saturating_sub(self.first_seen) >= RECOVERY_AGE
+    }
+
     pub(super) fn wants_salts(&self, now: u64) -> bool {
         !self.salts_stored
             && !self.cancelled()
-            && now < self.first_seen + GIVE_UP_SECONDS
+            && now < self.first_seen + RETENTION_SECONDS
             && now >= self.salts_due_at()
     }
 }
@@ -91,6 +105,7 @@ impl LiveMatch {
 impl LiveStore {
     pub(crate) fn empty(path: PathBuf) -> Self {
         Self {
+            not_before: 0,
             path,
             matches: BTreeMap::new(),
         }
@@ -103,15 +118,27 @@ impl LiveStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
-        let cutoff = now_seconds().saturating_sub(RETENTION_SECONDS);
+        let now = now_seconds();
+        let cutoff = now.saturating_sub(RETENTION_SECONDS);
         let lines = contents
             .lines()
             .filter_map(|line| serde_json::from_str::<LogLine>(line).ok())
-            .filter(|line| line.at >= cutoff)
             .collect::<Vec<_>>();
         let mut store = Self::empty(path.to_path_buf());
+        // Retain whole matches: a recent retry must not resurrect an expired
+        // start report or turn a cancelled lobby into an end-only report.
+        let expired = lines
+            .iter()
+            .filter(|line| line.at < cutoff)
+            .map(|line| line.match_id)
+            .collect::<BTreeSet<_>>();
         let mut kept = String::new();
         for line in &lines {
+            if expired.contains(&line.match_id)
+                && !matches!(line.event, LiveEvent::SaltLookup {not_before} if not_before > now)
+            {
+                continue;
+            }
             store.apply(line);
             kept.push_str(&serde_json::to_string(line).map_err(std::io::Error::other)?);
             kept.push('\n');
@@ -124,6 +151,13 @@ impl LiveStore {
     }
 
     pub(super) fn apply(&mut self, line: &LogLine) {
+        if let LiveEvent::SaltLookup { not_before } = line.event {
+            self.not_before = self.not_before.max(not_before);
+            if let Some(live) = self.matches.get_mut(&line.match_id) {
+                live.apply(line);
+            }
+            return;
+        }
         self.matches
             .entry(line.match_id)
             .or_insert_with(|| LiveMatch {
@@ -131,6 +165,14 @@ impl LiveStore {
                 ..LiveMatch::default()
             })
             .apply(line);
+    }
+
+    pub(super) fn next_due(&self, now: u64) -> Option<u64> {
+        self.matches
+            .values()
+            .filter(|live| live.wants_salts(now))
+            .min_by_key(|live| (live.recovering(now), live.salts_due_at()))
+            .map(|live| live.match_id)
     }
 
     pub(super) async fn record(&mut self, line: LogLine) -> Result<(), std::io::Error> {
@@ -204,7 +246,8 @@ mod tests {
         assert!(!live.wants_salts(6_000));
         assert!(live.wants_salts(7_000));
 
-        assert!(!live.wants_salts(1_000 + GIVE_UP_SECONDS));
+        assert!(live.wants_salts(1_000 + RECOVERY_AGE));
+        assert!(!live.wants_salts(1_000 + RETENTION_SECONDS));
         live.salts_stored = true;
         assert!(!live.wants_salts(7_000));
     }
@@ -218,12 +261,51 @@ mod tests {
             ended_at: Some(1_078),
             ..LiveMatch::default()
         };
-        assert!(!live.wants_salts(1_000 + GIVE_UP_SECONDS - 1));
+        assert!(!live.wants_salts(1_000 + RETENTION_SECONDS - 1));
         let real = LiveMatch {
             ended_at: Some(1_000 + CANCELLED_WITHIN_SECONDS),
             ..live
         };
         assert!(real.wants_salts(1_000 + CANCELLED_WITHIN_SECONDS + AFTER_END_SECONDS));
+    }
+
+    #[tokio::test]
+    async fn fresh_results_take_priority_and_recovery_cooldowns_survive_restart() {
+        let path =
+            std::env::temp_dir().join(format!("singularity-recovery-{}.jsonl", std::process::id()));
+        let now = now_seconds();
+        let mut store = LiveStore::empty(path.clone());
+        for report in [
+            line(1, LiveEvent::Started, None, now - RETENTION_SECONDS - 60),
+            line(1, LiveEvent::Ended, None, now - RETENTION_SECONDS + 20),
+            line(2, LiveEvent::Started, None, now - RECOVERY_AGE - 600),
+            line(3, LiveEvent::Ended, None, now - 90),
+        ] {
+            store.record(report).await.unwrap();
+        }
+        assert_eq!(store.next_due(now), Some(3));
+        store
+            .record(line(3, LiveEvent::SaltsStored, None, now))
+            .await
+            .unwrap();
+        assert_eq!(store.next_due(now), Some(2));
+        store
+            .record(line(
+                2,
+                LiveEvent::SaltLookup {
+                    not_before: now + 420,
+                },
+                None,
+                now,
+            ))
+            .await
+            .unwrap();
+        let reloaded = LiveStore::load(&path).await.unwrap();
+        assert_eq!(reloaded.not_before, now + 420);
+        assert!(!reloaded.matches.contains_key(&1));
+        assert_eq!(reloaded.next_due(now + 3599), None);
+        assert_eq!(reloaded.next_due(now + 3600), Some(2));
+        tokio::fs::remove_file(path).await.unwrap();
     }
 
     #[tokio::test]

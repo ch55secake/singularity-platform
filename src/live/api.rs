@@ -54,7 +54,10 @@ pub(crate) async fn report(
             }),
         ));
     }
-    if body.match_id == 0 || body.match_id > MAX_MATCH_ID || body.event == LiveEvent::SaltsStored {
+    if body.match_id == 0
+        || body.match_id > MAX_MATCH_ID
+        || !matches!(body.event, LiveEvent::Started | LiveEvent::Ended)
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorBody {
