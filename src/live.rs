@@ -18,7 +18,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use api::{list, refresh, report, status};
+pub(crate) use api::{heartbeat, list, refresh, report, status};
 use state::LogLine;
 pub(crate) use state::{LiveMatch, LiveStore};
 pub(crate) use worker::fetch_salts;

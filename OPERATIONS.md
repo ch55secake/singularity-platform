@@ -286,6 +286,20 @@ lists the next ten processed results.
 from `GET /live/status`. The three `.last-*-pass` files live beside the
 spool. Times indicate completed passes, not that every job succeeded.
 
+Collectors can send `POST /ingest/heartbeat` with their usual bearer token
+and `{"instance":123}` once a minute. Use a random, stable unsigned 32-bit
+installation ID, not a Steam ID. Success returns 204. Heartbeats share the
+ingest rate limit. The API keeps up to 64 opaque collector labels in memory
+for 24 hours. After restart, labels reappear on the next heartbeat. Older
+collectors can still report matches but don't provide heartbeat status.
+
+Use `/status alerts:on` to receive private Discord DMs and `/status alerts:off`
+to unsubscribe. Allow DMs from the server. Checks run every minute. Alerts
+cover five minutes without a previously seen heartbeat (including a closed
+collector or sleeping PC), 15 minutes without a worker pass, and three
+consecutive failed status requests. Recovery also sends a DM. A bot outage
+itself cannot be reported by this monitor.
+
 `/refresh match_id:123` uses `POST /live/123/refresh` outside the web proxy.
 This requires a configured read token and an existing, non-cancelled end
 report within retention. It shortens per-game backoff in memory without

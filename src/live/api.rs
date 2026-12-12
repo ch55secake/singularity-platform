@@ -32,13 +32,11 @@ pub(crate) struct AcceptedBody {
     accepted: bool,
 }
 
-/// `POST /ingest/live` from a collector.
-pub(crate) async fn report(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<ReportBody>,
-) -> Result<Json<AcceptedBody>, (StatusCode, Json<ErrorBody>)> {
-    let Some(collector_id) = authenticate(&headers, &state).await else {
+async fn collector(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, (StatusCode, Json<ErrorBody>)> {
+    let Some(collector_id) = authenticate(headers, state).await else {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(ErrorBody {
@@ -46,7 +44,7 @@ pub(crate) async fn report(
             }),
         ));
     };
-    if !allow_request(&state, &collector_id).await {
+    if !allow_request(state, &collector_id).await {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(ErrorBody {
@@ -54,6 +52,50 @@ pub(crate) async fn report(
             }),
         ));
     }
+    Ok(collector_id)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Heartbeat {
+    instance: u32,
+}
+
+pub(crate) async fn heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Heartbeat>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    let id = collector(&state, &headers).await?;
+    // A shared ingest token can cover several installations. Expose only
+    // short opaque labels, never credential names or machine names.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (id, body.instance).hash(&mut hash);
+    let key = hash.finish() as u32;
+    let now = now_seconds();
+    let mut store = state.live.lock().await;
+    store
+        .heartbeats
+        .retain(|_, at| now.saturating_sub(*at) < 86400);
+    if store.heartbeats.len() >= 64 && !store.heartbeats.contains_key(&key) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorBody {
+                error: "collector limit reached",
+            }),
+        ));
+    }
+    store.heartbeats.insert(key, now);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /ingest/live` from a collector.
+pub(crate) async fn report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ReportBody>,
+) -> Result<Json<AcceptedBody>, (StatusCode, Json<ErrorBody>)> {
+    let collector_id = collector(&state, &headers).await?;
     if body.match_id == 0
         || body.match_id > MAX_MATCH_ID
         || !matches!(body.event, LiveEvent::Started | LiveEvent::Ended)
@@ -127,5 +169,12 @@ pub(crate) async fn status(
     headers: HeaderMap,
 ) -> Result<Json<std::collections::BTreeMap<String, u64>>, (StatusCode, Json<ErrorBody>)> {
     read_api::authorize(&headers, &state.read_api)?;
-    Ok(Json(crate::worker_status::last_passes().await))
+    let mut times = crate::worker_status::last_passes().await;
+    let now = now_seconds();
+    for (key, at) in &state.live.lock().await.heartbeats {
+        if now.saturating_sub(*at) < 86400 {
+            times.insert(format!("collector-{key:08x}"), *at);
+        }
+    }
+    Ok(Json(times))
 }

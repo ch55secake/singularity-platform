@@ -41,6 +41,7 @@ pub(crate) struct LiveMatch {
 }
 
 pub(crate) struct LiveStore {
+    pub(super) heartbeats: BTreeMap<u32, u64>,
     pub(super) not_before: u64,
     path: PathBuf,
     pub(super) matches: BTreeMap<u64, LiveMatch>,
@@ -124,6 +125,7 @@ impl LiveStore {
             not_before: 0,
             path,
             matches: BTreeMap::new(),
+            heartbeats: BTreeMap::new(),
         }
     }
 

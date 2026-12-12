@@ -36,6 +36,7 @@ use crate::discord_live::{
 };
 use crate::live::CANCELLED_WITHIN_SECONDS;
 
+mod health;
 mod panels;
 mod tracking;
 
@@ -187,6 +188,8 @@ struct LinkedAccount {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StateFile {
+    #[serde(default)]
+    health_subscribers: BTreeMap<u64, BTreeSet<String>>,
     /// None on upgrade: seed the lookback from the old cursor without reposting.
     #[serde(default)]
     processed_matches: Option<BTreeMap<u64, u32>>,
@@ -304,10 +307,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let live_task = tokio::spawn(async move { poll_live_matches(live_service).await });
     let reported_service = Arc::clone(&service);
     let reported_task = tokio::spawn(async move { poll_reported_matches(reported_service).await });
+    let health_task = tokio::spawn(health::monitor(service));
     let result = client.start().await;
     poll_task.abort();
     live_task.abort();
     reported_task.abort();
+    health_task.abort();
     result?;
     Ok(())
 }
@@ -2030,6 +2035,7 @@ fn empty_state() -> StateFile {
         live_messages: BTreeMap::new(),
         live_phases: BTreeMap::new(),
         live_unfilled: BTreeSet::new(),
+        health_subscribers: BTreeMap::new(),
         live_retry_after: BTreeMap::new(),
     }
 }
