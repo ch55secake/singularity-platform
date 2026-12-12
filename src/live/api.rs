@@ -14,6 +14,105 @@ use crate::{
 
 use super::{DEFAULT_LIST_SECONDS, LiveEvent, LiveMatch, LogLine};
 
+// A short-lived copy of the bot's existing lookup. No names, Steam accounts,
+// reporter IDs or installation IDs are part of the browser response.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Scout {
+    pub team: u8,
+    pub hero: String,
+    pub rank: String,
+    pub friend: bool,
+    pub hero_games: Option<(u32, u32)>,
+    pub recent: Option<(usize, usize)>,
+    pub stack: Option<char>,
+}
+
+const LOBBY_TTL: u64 = 2 * 60 * 60;
+
+pub(crate) async fn publish_scout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Json(cards): Json<Vec<Scout>>,
+) -> Result<Json<bool>, (StatusCode, Json<ErrorBody>)> {
+    if !state.read_api.requires_token() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "scouting requires authentication",
+            }),
+        ));
+    }
+    read_api::authorize(&headers, &state.read_api)?;
+    if cards.len() > 24
+        || cards
+            .iter()
+            .any(|c| c.team > 1 || c.hero.len() > 128 || c.rank.len() > 128)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "invalid scouting roster",
+            }),
+        ));
+    }
+    let now = now_seconds();
+    let mut store = state.live.lock().await;
+    store
+        .scouts
+        .retain(|_, (t, _)| now.saturating_sub(*t) < LOBBY_TTL);
+    store.scouts.insert(id, (now, cards));
+    Ok(Json(true))
+}
+
+pub(crate) async fn dashboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
+    read_api::authorize(&headers, &state.read_api)?;
+    let now = now_seconds();
+    let workers = crate::worker_status::last_passes().await;
+    let store = state.live.lock().await;
+    let ages: Vec<_> = store
+        .heartbeats
+        .values()
+        .map(|at| now.saturating_sub(*at))
+        .filter(|age| *age < 86400)
+        .collect();
+    let mut games = Vec::new();
+    for report in store.recent(now.saturating_sub(super::RETENTION_SECONDS)) {
+        if report.cancelled() {
+            continue;
+        }
+        let phase = if report.salts_stored {
+            "processing"
+        } else if report.ended_at.is_some() {
+            "waiting"
+        } else if now.saturating_sub(report.first_seen) < LOBBY_TTL {
+            "live"
+        } else {
+            "unconfirmed"
+        };
+        let scout = store
+            .scouts
+            .get(&report.match_id)
+            .filter(|_| phase == "live")
+            .map(|(_, cards)| cards);
+        games.push(serde_json::json!({"id":report.match_id,"start":report.first_seen,"end":report.ended_at,"phase":phase,"scout":scout}));
+    }
+    for (&id, (at, cards)) in &store.scouts {
+        if !store.matches.contains_key(&id) && now.saturating_sub(*at) < LOBBY_TTL {
+            games.push(
+                serde_json::json!({"id":id,"start":at,"end":null,"phase":"live","scout":cards}),
+            );
+        }
+    }
+    Ok(Json(
+        serde_json::json!({"now":now,"workers":workers,"collectors":ages.len(),
+        "online":ages.iter().filter(|age|**age<300).count(),"games":games}),
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReportBody {
     match_id: u64,

@@ -477,6 +477,24 @@ impl ApiClient {
         self.base_url.strip_suffix("/api").unwrap_or(&self.base_url)
     }
 
+    fn publish_scout(&self, id: u64, cards: Vec<crate::live::Scout>) {
+        if self.token.is_none() {
+            return;
+        }
+        let api = self.clone();
+        tokio::spawn(async move {
+            let req = api
+                .http
+                .post(format!("{}/live/{id}/scout", api.root()))
+                .timeout(Duration::from_secs(3))
+                .header("Content-Type", "application/json")
+                .body(serde_json::to_vec(&cards).expect("scout cards serialize"));
+            if let Err(error) = api.request::<bool>(req).await {
+                warn!(%error,"Could not cache scouting for the dashboard");
+            }
+        });
+    }
+
     async fn encounters(
         &self,
         active: &ActiveMatch,
@@ -1034,6 +1052,7 @@ impl Service {
                     self.api.encounters(&active, &linked, &[]),
                 )
                 .await;
+            self.api.publish_scout(active.match_id, post.scout);
             let message = CreateMessage::new()
                 .content(live_heading(&active, ""))
                 .embeds(post.embeds)
@@ -1289,6 +1308,7 @@ impl Service {
                 self.api.encounters(&active, &linked, &report.account_ids),
             )
             .await;
+        self.api.publish_scout(report.match_id, post.scout);
         let _update = self.message_update.lock().await;
         if !self
             .state

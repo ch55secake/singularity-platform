@@ -436,3 +436,9 @@ malformed complete-line warnings before manually repairing a spool.
 The baseline keeps only salt records. Once replay downloading is added, raw
 metadata and demos should be deleted after successful parsing unless explicitly
 retained for debugging.
+
+### Website insights
+
+`/api/players/by-name/{name}/games` and `/favourites` accept configured group names only. The first returns game metrics, the second counts distinct matches per item and hero. `/api/matches/{id}/records` returns record labels by slot for a numeric match ID.
+
+`/api/tracking` shows 24 hours of reports, aggregate collector counts and last worker passes. The bot sends the existing scouting result to authenticated `POST /live/{id}/scout` outside the website proxy. Only hero, rank, team, friend flag, stack and game/win counts are cached in memory for live display. The website never starts a broadcast lookup. Restarting the API clears the scouting cache.
