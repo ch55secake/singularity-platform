@@ -91,9 +91,15 @@ pub(super) async fn handle(
     let api = &service.api;
     if name == "weekly" {
         let previous = string_option(&options, "period").as_deref() == Some("previous");
-        let state = service.state.lock().await;
-        return Ok(match state.file.recaps.weekly(now_seconds(), previous) {
-            Some(embed) => Reply::Embed(Box::new(embed)),
+        let report = service
+            .state
+            .lock()
+            .await
+            .file
+            .recaps
+            .weekly(now_seconds(), previous);
+        return Ok(match report {
+            Some(report) => Reply::Panel(Box::new(report.response().await)),
             None => Reply::Text("No group results recorded for that week.".into()),
         });
     }

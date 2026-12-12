@@ -37,6 +37,7 @@ use crate::discord_live::{
 use crate::live::CANCELLED_WITHIN_SECONDS;
 use crate::read_api::records::BySlot;
 
+mod charts;
 mod health;
 mod panels;
 mod performance;
@@ -247,6 +248,7 @@ struct Service {
     feed_waiters: Mutex<HashMap<u64, FeedWaiter>>,
     refresh_feed: Notify,
     message_update: Mutex<()>,
+    comparisons: Mutex<BTreeMap<u64, charts::Comparison>>,
 }
 
 struct Handler {
@@ -254,6 +256,7 @@ struct Handler {
 }
 
 enum Reply {
+    Panel(Box<EditInteractionResponse>),
     Text(String),
     Embed(Box<CreateEmbed>),
     Post(Post),
@@ -306,6 +309,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         feed_waiters: Mutex::new(HashMap::new()),
         refresh_feed: Notify::new(),
         message_update: Mutex::new(()),
+        comparisons: Mutex::default(),
     });
 
     let mut client = DiscordClient::builder(&config.token, GatewayIntents::empty())
@@ -928,6 +932,12 @@ impl EventHandler for Handler {
             return;
         }
         if let Interaction::Component(component) = interaction {
+            if component.data.custom_id.starts_with("compare:") {
+                if let Err(error) = charts::select(&self.service, &context.http, &component).await {
+                    warn!(%error,"Comparison chart unavailable");
+                }
+                return;
+            }
             if let Err(error) = panels::handle(&self.service, &context.http, &component).await {
                 warn!(%error, "Discord match panel failed");
             }
@@ -959,6 +969,7 @@ impl EventHandler for Handler {
             Err(error) => Reply::Text(error.to_string()),
         };
         let response = match reply {
+            Reply::Panel(panel) => *panel,
             Reply::Text(content) => EditInteractionResponse::new().content(content),
             Reply::Embed(embed) => EditInteractionResponse::new().embed(*embed),
             Reply::Post(post) => EditInteractionResponse::new()

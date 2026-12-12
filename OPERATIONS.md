@@ -442,3 +442,9 @@ retained for debugging.
 `/api/players/by-name/{name}/games` and `/favourites` accept configured group names only. The first returns game metrics, the second counts distinct matches per item and hero. `/api/matches/{id}/records` returns record labels by slot for a numeric match ID.
 
 `/api/tracking` shows 24 hours of reports, aggregate collector counts and last worker passes. The bot sends the existing scouting result to authenticated `POST /live/{id}/scout` outside the website proxy. Only hero, rank, team, friend flag, stack and game/win counts are cached in memory for live display. The website never starts a broadcast lookup. Restarting the API clears the scouting cache.
+
+### Discord charts and match navigation
+
+Use `/compare` to switch between the last 5, 10, 20 or all matching games. The private chart buttons reference the initiating user's snapshot, valid for 15 minutes or the latest 64 comparisons until restart. `/weekly` and the scheduled Sunday recap include a graphical impact leaderboard. Text results are still available when rendering is busy.
+
+Open `/match` to browse earlier and later results, use **My performance** after `/link`, or check **Rematch history** for past meetings with the opposing team. Historical lookups stop at the selected match's start and use match ID to break ties. All button responses stay private.

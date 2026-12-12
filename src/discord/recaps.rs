@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt::Write,
+};
 
 use serde::{Deserialize, Serialize};
 use serenity::all::{CreateAllowedMentions, CreateEmbed, CreateMessage, Http, Nonce};
@@ -104,7 +107,7 @@ impl Recaps {
         }
     }
 
-    pub(super) fn weekly(&self, now: u64, previous: bool) -> Option<CreateEmbed> {
+    pub(super) fn weekly(&self, now: u64, previous: bool) -> Option<super::charts::Report> {
         let end = week_end(now) - if previous { WEEK } else { 0 };
         let summary = self.weeks.get(&end)?;
         let mut players: Vec<_> = summary.players.iter().collect();
@@ -132,7 +135,31 @@ impl Recaps {
             })
             .description(description)
             .colour(0x5865F2);
+        let mut svg = super::charts::canvas(210 + players.len().min(10) * 54);
+        let won = summary.rate() * 8;
+        let scale = players
+            .iter()
+            .map(|(_, p)| p.impact.abs())
+            .fold(1.0f64, f64::max);
+        write!(svg,r##"<text x="40" y="44" fill="#9daecc">SINGULARITY  /  {}</text>
+            <text x="40" y="103" font-size="42" font-weight="bold">{}W  /  {}L</text>
+            <text x="900" y="100" text-anchor="end" font-size="29">{}% wins  ·  {}h {:02}m</text>
+            <rect x="40" y="126" width="800" height="12" rx="4" fill="#f38083"/>
+            <rect x="40" y="126" width="{won}" height="12" rx="4" fill="#56cf9c"/>
+            <g fill="#9daecc" font-size="16"><text x="40" y="179">PLAYER</text><text x="315" y="179">GAMES</text><text x="480" y="179">SOULS/MIN</text><text x="760" y="179">TOTAL IMPACT</text></g>"##,
+            if previous {"WEEKLY RECAP"} else {"THIS WEEK"},summary.wins,summary.losses,summary.rate(),summary.seconds/3600,summary.seconds/60%60).unwrap();
         for (rank, (who, p)) in players.into_iter().take(10).enumerate() {
+            let y = 219 + rank * 54;
+            let width = (p.impact.abs() / scale * 101.).round() as usize;
+            let (start, colour) = if p.impact < 0.0 {
+                (749 - width, "#f38083")
+            } else {
+                (749, "#56cf9c")
+            };
+            write!(svg,r##"<text x="40" y="{y}">{}. {}</text><text x="340" y="{y}" text-anchor="middle">{}</text><text x="530" y="{y}" text-anchor="middle">{}</text>
+                <rect x="{start}" y="{}" width="{width}" height="17" rx="3" fill="{colour}"/>
+                <text x="918" y="{y}" text-anchor="end" fill="{colour}">{:+.1}</text>"##,
+                rank+1,super::scorecard::escape(who,17),p.games,p.souls*60/p.seconds.max(1),y-16,p.impact).unwrap();
             embed = embed.field(
                 format!(
                     "{}. {} · {:.1} total impact",
@@ -150,23 +177,16 @@ impl Recaps {
                 false,
             );
         }
-        Some(embed)
+        svg.push_str("</svg>");
+        Some(super::charts::Report { embed, svg })
     }
 
-    fn weekly_post(&self, now: u64) -> Option<(u64, CreateMessage)> {
+    fn weekly_post(&self, now: u64) -> Option<(u64, super::charts::Report)> {
         let end = week_end(now) - WEEK;
         if !self.seeded || end <= self.posted_week || now - end >= TRACKED_WINDOW_SECONDS {
             return None;
         }
-        let embed = self.weekly(now, true)?;
-        Some((
-            end,
-            CreateMessage::new()
-                .embed(embed)
-                .allowed_mentions(CreateAllowedMentions::new())
-                .nonce(Nonce::String(format!("week:{end}")))
-                .enforce_nonce(true),
-        ))
+        Some((end, self.weekly(now, true)?))
     }
 
     fn delivered(&mut self) {
@@ -331,7 +351,15 @@ impl Service {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let now = now_seconds();
         let weekly = self.state.lock().await.file.recaps.weekly_post(now);
-        if let Some((end, message)) = weekly {
+        if let Some((end, report)) = weekly {
+            let mut message = CreateMessage::new()
+                .embed(report.embed)
+                .allowed_mentions(CreateAllowedMentions::new())
+                .nonce(Nonce::String(format!("week:{end}")))
+                .enforce_nonce(true);
+            if let Some(image) = super::scorecard::chart(report.svg).await {
+                message = message.add_file(image);
+            }
             match self.config.channel_id.send_message(http, message).await {
                 Ok(_) => {
                     let mut state = self.state.lock().await;

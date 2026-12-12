@@ -222,30 +222,23 @@ pub(super) async fn handle(
     if a.account == b.account {
         return Err(ApiError("Choose two different players.".into()));
     }
-    let embed = if command.data.name == "duo" {
-        duo(&a, &b)
-    } else {
-        let hero = string_option(&opts, "hero");
-        for player in [&mut a, &mut b] {
-            if let Some(hero) = &hero {
-                player
-                    .games
-                    .retain(|g| g.hero.eq_ignore_ascii_case(hero.trim()));
-            }
-            if let Some(n) = integer_option(&opts, "last") {
-                player.games.truncate(n as usize);
-            }
+    if command.data.name == "duo" {
+        return Ok(Reply::Embed(Box::new(duo(&a, &b).colour(0x5865F2))));
+    }
+    let hero = string_option(&opts, "hero");
+    for player in [&mut a, &mut b] {
+        if let Some(hero) = &hero {
+            player
+                .games
+                .retain(|g| g.hero.eq_ignore_ascii_case(hero.trim()));
         }
-        let title = hero.map_or_else(
-            || "Player comparison".into(),
-            |h| format!("Comparison · {}", safe_embed_text(&h, 40)),
-        );
-        CreateEmbed::new()
-            .title(title)
-            .field(a.name, summary(&a.games), true)
-            .field(b.name, summary(&b.games), true)
-    };
-    Ok(Reply::Embed(Box::new(embed.colour(0x5865F2))))
+    }
+    let title = hero.map_or_else(
+        || "Player comparison".into(),
+        |h| format!("Comparison · {}", safe_embed_text(&h, 40)),
+    );
+    let window = integer_option(&opts, "last").unwrap_or(0) as usize;
+    Ok(super::charts::compare(service, command, &title, &a, &b, window).await)
 }
 
 fn form(games: &[Game], window: usize) -> CreateEmbed {

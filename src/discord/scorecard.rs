@@ -35,7 +35,7 @@ struct Image {
     fallback: String,
 }
 
-fn escape(value: &str, limit: usize) -> String {
+pub(super) fn escape(value: &str, limit: usize) -> String {
     value
         .chars()
         .filter(|c| !c.is_control())
@@ -229,6 +229,38 @@ async fn download(client: reqwest::Client, url: String) -> Option<(String, Vec<u
     Some((url, bytes))
 }
 
+fn raster(svg: &str) -> anyhow::Result<Pixmap> {
+    let fonts = usvg::FontdbResolver::system();
+    let tree = usvg::Tree::from_str(
+        svg,
+        &usvg::Options::default(),
+        &usvg::Resolvers {
+            font: &fonts,
+            ..Default::default()
+        },
+    )?;
+    let size = tree.size().to_int_size();
+    let mut canvas = Pixmap::new(size.width(), size.height())
+        .ok_or_else(|| anyhow::anyhow!("invalid chart dimensions"))?;
+    resvg::render(&tree, Transform::identity(), &mut canvas.as_mut());
+    Ok(canvas)
+}
+
+pub(super) async fn chart(svg: String) -> Option<serenity::all::CreateAttachment> {
+    let permit = RENDERS.try_acquire().ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let bytes = raster(&svg).ok()?.encode_png().ok()?;
+        Some(serenity::all::CreateAttachment::bytes(
+            bytes,
+            "singularity.png",
+        ))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(super) async fn generate(
     detail: ApiMatchDetail,
     friends: Vec<(String, String)>,
@@ -273,18 +305,7 @@ pub(super) async fn generate(
             }
         }
         svg.push_str("</svg>");
-        let fonts = usvg::FontdbResolver::system();
-        let tree = usvg::Tree::from_str(
-            &svg,
-            &usvg::Options::default(),
-            &usvg::Resolvers {
-                font: &fonts,
-                ..Default::default()
-            },
-        )?;
-        let size=tree.size().to_int_size();
-        let mut canvas = Pixmap::new(size.width(),size.height()).unwrap();
-        resvg::render(&tree, Transform::identity(), &mut canvas.as_mut());
+        let mut canvas = raster(&svg)?;
         for image in images {
             let Some(bytes) = assets.get(&image.url) else {
                 continue;
