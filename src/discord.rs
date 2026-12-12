@@ -203,6 +203,8 @@ struct StateFile {
     /// The live post for each reported match, deleted if the match is cancelled.
     #[serde(default)]
     live_messages: BTreeMap<u64, u64>,
+    #[serde(default)]
+    live_phases: BTreeMap<u64, MatchPhase>,
     /// Live posts still saying "match found", finished after a restart.
     #[serde(default)]
     live_unfilled: BTreeSet<u64>,
@@ -226,6 +228,7 @@ struct Service {
     live_in_flight: Mutex<HashSet<u64>>,
     feed_waiters: Mutex<HashMap<u64, FeedWaiter>>,
     refresh_feed: Notify,
+    message_update: Mutex<()>,
 }
 
 struct Handler {
@@ -284,6 +287,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         live_in_flight: Mutex::new(HashSet::new()),
         feed_waiters: Mutex::new(HashMap::new()),
         refresh_feed: Notify::new(),
+        message_update: Mutex::new(()),
     });
 
     let mut client = DiscordClient::builder(&config.token, GatewayIntents::empty())
@@ -914,8 +918,13 @@ impl Service {
                 .embeds(post.embeds)
                 .allowed_mentions(CreateAllowedMentions::new());
             let result = async {
-                self.service_send_message(&http, message).await?;
-                self.remember_live_post(active.match_id).await?;
+                let _update = self.message_update.lock().await;
+                if self.state.lock().await.file.processed(active.match_id) {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
+                let sent = self.config.channel_id.send_message(&http, message).await?;
+                self.remember_live_post(active.match_id, sent.id, false)
+                    .await?;
                 self.remember_live_friends(active.match_id, post.friends)
                     .await
             }
@@ -959,15 +968,27 @@ impl Service {
         state.save().await
     }
 
-    async fn remember_live_post(&self, match_id: u64) -> Result<(), Box<dyn std::error::Error>> {
+    async fn remember_live_post(
+        &self,
+        match_id: u64,
+        message: MessageId,
+        unfilled: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut state = self.state.lock().await;
+        state.file.live_messages.insert(match_id, message.get());
+        if unfilled {
+            state.file.live_unfilled.insert(match_id);
+        }
+        state.file.live_retry_after.remove(&match_id);
         state.file.live_posted.push(match_id);
         let excess = state
             .file
             .live_posted
             .len()
             .saturating_sub(LIVE_POSTED_LIMIT);
-        state.file.live_posted.drain(..excess);
+        for old in state.file.live_posted.drain(..excess).collect::<Vec<_>>() {
+            state.file.forget_message(old);
+        }
         state.save().await
     }
 
@@ -1004,9 +1025,7 @@ impl Service {
                 }
             }
             let mut state = self.state.lock().await;
-            state.file.live_messages.remove(&report.match_id);
-            state.file.live_unfilled.remove(&report.match_id);
-            state.file.live_retry_after.remove(&report.match_id);
+            state.file.forget_message(report.match_id);
             if let Err(error) = state.save().await {
                 warn!(%error, "Could not save the bot state");
             }
@@ -1025,6 +1044,13 @@ impl Service {
             .await?;
         self.delete_cancelled_posts(&reported).await;
         for report in reported {
+            if let Some(phase) = MatchPhase::after_play(&report, now) {
+                self.feed_waiters.lock().await.remove(&report.match_id);
+                if let Err(error) = self.update_phase(&report, phase).await {
+                    warn!(match_id = report.match_id, %error, "Could not update match status");
+                }
+                continue;
+            }
             let Some(started_at) = report.started_at else {
                 continue;
             };
@@ -1047,11 +1073,6 @@ impl Service {
             if !fresh {
                 // Dropping the sender cancels any queued or running lookup.
                 self.feed_waiters.lock().await.remove(&report.match_id);
-                if let Some(message_id) = unfilled
-                    && let Err(error) = self.finish_expired_live_post(&report, message_id).await
-                {
-                    warn!(match_id = report.match_id, %error, "Expired live post could not be finalized");
-                }
                 continue;
             }
             if unfilled.is_none() && (posted || retry_after.is_some_and(|at| at > now)) {
@@ -1101,6 +1122,10 @@ impl Service {
             );
             MessageId::new(message_id)
         } else {
+            let _update = self.message_update.lock().await;
+            if self.state.lock().await.file.processed(report.match_id) {
+                return Ok(());
+            }
             let message = self
                 .config
                 .channel_id
@@ -1111,23 +1136,8 @@ impl Service {
                         .allowed_mentions(CreateAllowedMentions::new()),
                 )
                 .await?;
-            // Remember it now so a restart doesn't post the match twice, and
-            // so a restart can finish it.
-            self.remember_live_post(report.match_id).await?;
-            let mut state = self.state.lock().await;
-            state
-                .file
-                .live_messages
-                .insert(report.match_id, message.id.get());
-            while state.file.live_messages.len() > LIVE_POSTED_LIMIT {
-                if let Some((old_match_id, _)) = state.file.live_messages.pop_first() {
-                    state.file.live_unfilled.remove(&old_match_id);
-                    state.file.live_retry_after.remove(&old_match_id);
-                }
-            }
-            state.file.live_unfilled.insert(report.match_id);
-            state.file.live_retry_after.remove(&report.match_id);
-            state.save().await?;
+            self.remember_live_post(report.match_id, message.id, true)
+                .await?;
             info!(match_id = report.match_id, "Posted match found");
             message.id
         };
@@ -1152,6 +1162,7 @@ impl Service {
         let post = live
             .scout(&active, &linked, &names, &report.account_ids)
             .await;
+        let _update = self.message_update.lock().await;
         if !self
             .state
             .lock()
@@ -1241,27 +1252,51 @@ impl Service {
         );
     }
 
-    async fn finish_expired_live_post(
+    async fn update_phase(
         &self,
         report: &ApiLiveMatch,
-        message_id: u64,
+        phase: MatchPhase,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let Some(http) = self.http.lock().await.clone() else {
             return Ok(());
         };
-        let linked = Self::linked_accounts(&*self.state.lock().await);
-        self.config
+        let _update = self.message_update.lock().await;
+        let state = self.state.lock().await;
+        let id = report.match_id;
+        let Some(&message_id) = state.file.live_messages.get(&id) else {
+            return Ok(());
+        };
+        if state.file.processed(id)
+            || state.file.live_phases.get(&id) == Some(&phase)
+            || (phase == MatchPhase::Unscouted && !state.file.live_unfilled.contains(&id))
+        {
+            return Ok(());
+        }
+        let who = players_text(report, &Self::linked_accounts(&state));
+        drop(state);
+        let mut content = format!("{} · Match `{id}`", phase.label());
+        if !who.is_empty() {
+            content.push_str(&format!("\n👥 {who}"));
+        }
+        let result = self
+            .config
             .channel_id
             .edit_message(
                 &http,
                 MessageId::new(message_id),
-                EditMessage::new().content(format!(
-                    "{}\nCouldn't read the lobby for this match.",
-                    match_found_text(report, &linked)
-                )),
+                EditMessage::new()
+                    .content(content)
+                    .allowed_mentions(CreateAllowedMentions::new()),
             )
-            .await?;
+            .await;
         let mut state = self.state.lock().await;
+        match result {
+            Err(error) if missing_message(&error) => state.file.forget_message(id),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                state.file.live_phases.insert(id, phase);
+            }
+        }
         state.file.live_unfilled.remove(&report.match_id);
         state.file.live_retry_after.remove(&report.match_id);
         state.save().await?;
@@ -1326,9 +1361,14 @@ impl Service {
                 }
                 result => result?,
             };
+            let _update = self.message_update.lock().await;
             let mut state = self.state.lock().await;
             let reporters = reported.get(&event.match_id);
-            if reporters.is_some() || detail.players.iter().any(|player| player.member.is_some()) {
+            let existing = state.file.live_messages.get(&event.match_id).copied();
+            if existing.is_some()
+                || reporters.is_some()
+                || detail.players.iter().any(|player| player.member.is_some())
+            {
                 let linked = Self::linked_accounts(&state);
                 let mut played_by = reporters
                     .into_iter()
@@ -1354,14 +1394,10 @@ impl Service {
                 if late {
                     post.content.push_str("\n↩️ Recovered result");
                 }
-                let message = CreateMessage::new()
-                    .content(post.content)
-                    .components(post.components)
-                    .embeds(post.embeds)
-                    .allowed_mentions(CreateAllowedMentions::new());
                 drop(state);
-                self.service_send_message(&http, message).await?;
+                self.publish_result(&http, existing, post).await?;
                 state = self.state.lock().await;
+                state.file.forget_message(event.match_id);
                 state.file.session = session;
             }
             state.file.remember_processed(&event, cutoff);
@@ -1370,17 +1406,52 @@ impl Service {
         Ok(())
     }
 
-    async fn service_send_message(
+    async fn publish_result(
         &self,
         http: &Http,
-        message: CreateMessage,
+        existing: Option<u64>,
+        post: Post,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(id) = existing {
+            let edit = EditMessage::new()
+                .content(post.content.clone())
+                .components(post.components.clone())
+                .embeds(post.embeds.clone())
+                .allowed_mentions(CreateAllowedMentions::new());
+            match self
+                .config
+                .channel_id
+                .edit_message(http, MessageId::new(id), edit)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error) if missing_message(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let message = CreateMessage::new()
+            .content(post.content)
+            .components(post.components)
+            .embeds(post.embeds)
+            .allowed_mentions(CreateAllowedMentions::new());
         self.config.channel_id.send_message(http, message).await?;
         Ok(())
     }
 }
 
 impl StateFile {
+    fn processed(&self, id: u64) -> bool {
+        self.processed_matches
+            .as_ref()
+            .is_some_and(|seen| seen.contains_key(&id))
+    }
+
+    fn forget_message(&mut self, id: u64) {
+        self.live_messages.remove(&id);
+        self.live_unfilled.remove(&id);
+        self.live_retry_after.remove(&id);
+        self.live_phases.remove(&id);
+    }
     fn seed_processed(&mut self, events: &[ApiMatchEvent], cutoff: u32) {
         if !self.initialized {
             (self.last_start_time, self.last_match_id) = events
@@ -1405,6 +1476,41 @@ impl StateFile {
         seen.insert(event.match_id, event.start_time);
         (self.last_start_time, self.last_match_id) =
             (self.last_start_time, self.last_match_id).max((event.start_time, event.match_id));
+    }
+}
+
+fn missing_message(error: &serenity::Error) -> bool {
+    matches!(error, serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response)) if response.error.code == 10008)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum MatchPhase {
+    Unscouted,
+    Waiting,
+    Delayed,
+}
+
+impl MatchPhase {
+    fn after_play(report: &ApiLiveMatch, now: u64) -> Option<Self> {
+        if cancelled(report) {
+            return None;
+        }
+        match report.ended_at {
+            Some(end) if now.saturating_sub(end) >= 5 * 60 => Some(Self::Delayed),
+            Some(_) => Some(Self::Waiting),
+            None if now.saturating_sub(report.started_at?) >= REPORTED_MAX_AGE_SECONDS => {
+                Some(Self::Unscouted)
+            }
+            None => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unscouted => "🔵 **Match tracked** · Lobby unavailable",
+            Self::Waiting => "🟡 **Match finished** · Waiting for results",
+            Self::Delayed => "🟠 **Results delayed** · Waiting for match data",
+        }
     }
 }
 
@@ -1896,6 +2002,7 @@ fn empty_state() -> StateFile {
         live_posted: Vec::new(),
         live_friends: BTreeMap::new(),
         live_messages: BTreeMap::new(),
+        live_phases: BTreeMap::new(),
         live_unfilled: BTreeSet::new(),
         live_retry_after: BTreeMap::new(),
     }
@@ -2090,6 +2197,32 @@ mod tests {
         );
         let message = serde_json::json!({"content": post.content, "embeds": post.embeds});
         println!("{message}");
+    }
+
+    #[test]
+    fn lifecycle_separates_long_games_from_delayed_results() {
+        let mut report = ApiLiveMatch {
+            match_id: 7,
+            started_at: Some(100),
+            ended_at: None,
+            account_ids: vec![],
+        };
+        assert_eq!(MatchPhase::after_play(&report, 200), None);
+        assert_eq!(
+            MatchPhase::after_play(&report, 3000),
+            Some(MatchPhase::Unscouted)
+        );
+        report.ended_at = Some(3100);
+        assert_eq!(
+            MatchPhase::after_play(&report, 3399),
+            Some(MatchPhase::Waiting)
+        );
+        assert_eq!(
+            MatchPhase::after_play(&report, 3400),
+            Some(MatchPhase::Delayed)
+        );
+        report.ended_at = Some(150);
+        assert_eq!(MatchPhase::after_play(&report, 3400), None);
     }
 
     #[test]
