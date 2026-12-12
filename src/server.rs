@@ -26,6 +26,7 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/live/status", get(live::status))
         .route("/live/encounters", post(read_api::encounters::lookup))
         .route("/live/{id}/refresh", post(live::refresh))
+        .route("/live/{id}/records", get(read_api::records::lookup))
         .route("/matches", get(read_api::list_matches))
         .route("/lane-pairings", get(read_api::get_lane_pairings))
         .route("/sessions", get(read_api::list_sessions))

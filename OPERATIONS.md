@@ -276,6 +276,14 @@ bot sends a new recap. Editing a message does not send a new notification.
 
 ### Collector match reports
 
+Friend recaps compare kills, assists, hero damage, healing and souls with
+earlier processed games in the same game and match mode. A personal best
+requires ten prior samples for that stat, a hero best five on that hero.
+Ties do not qualify. A personal best replaces a hero best for the same stat.
+Win streaks appear at three and every multiple of five. The private
+`GET /live/{id}/records` lookup uses match time, including for late results.
+If the lookup fails, the normal recap still posts.
+
 Live scouting cards mark returning players with 🔁. Against and With show
 the group's record in previously processed games with that player, followed
 by the last encounter and their hero then. Only friends in the current lobby

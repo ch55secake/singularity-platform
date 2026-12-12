@@ -18,6 +18,7 @@ mod match_context;
 mod match_detail;
 mod matches;
 pub(crate) mod players;
+pub(crate) mod records;
 mod resource_reparse;
 mod sessions;
 
