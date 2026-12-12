@@ -46,8 +46,12 @@ impl ClickHouseClient {
         let mut request = self
             .client
             .post(url)
-            // Return UInt64/Int64 as JSON numbers, not quoted strings.
-            .query(&[("output_format_json_quote_64bit_integers", "0")])
+            // Resolve ReplacingMergeTree versions before joins, aggregation and
+            // pagination, including inside views. Background merges can lag.
+            .query(&[
+                ("final", "1"),
+                ("output_format_json_quote_64bit_integers", "0"),
+            ])
             // The SQL goes in the body: ClickHouse rejects a POST without a
             // body (411 Length Required), and long queries stay out of the URL.
             .header("content-type", "text/plain")
@@ -172,6 +176,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reads_request_merged_versions_before_aggregation() {
+        use axum::{Router, extract::Query, routing::post};
+        use std::collections::HashMap;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/",
+            post(
+                |Query(settings): Query<HashMap<String, String>>| async move {
+                    if settings.get("final").map(String::as_str) == Some("1") {
+                        r#"{"matches":1}"#
+                    } else {
+                        r#"{"matches":2}"#
+                    }
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let clickhouse = ClickHouseClient {
+            client: reqwest::Client::new(),
+            url: Some(format!("http://{address}")),
+            user: None,
+            password: None,
+        };
+        let rows = clickhouse
+            .query("SELECT count() AS matches FROM matches")
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(rows[0]["matches"], 1);
+    }
+
+    #[tokio::test]
     async fn insert_sends_sql_and_json_each_row_body() {
         #[derive(Serialize)]
         struct Row {
@@ -209,6 +247,7 @@ mod tests {
                 }
             }
             let request = String::from_utf8_lossy(&request);
+            assert!(!request.lines().next().unwrap().contains("final="));
             assert!(request.contains("replay_reparse_requests"));
             assert!(request.contains("{\"match_id\":123}"));
             stream
