@@ -66,13 +66,14 @@ pub(super) struct MapData {
 pub(super) async fn load_replay_resources(
     state: &ReadApiState,
     match_id: u64,
+    map: &MapData,
 ) -> Result<Vec<ReplayResourceEvent>, (StatusCode, Json<ErrorBody>)> {
     let sql = format!(
         "SELECT entity_index, event_index, argMax(tick, model_version) AS tick, argMax(time_s, model_version) AS time_s, argMax(resource_kind, model_version) AS resource_kind, argMax(active, model_version) AS active, argMax(x, model_version) AS x, argMax(y, model_version) AS y FROM {db}.replay_resources WHERE match_id = {match_id} GROUP BY entity_index, event_index ORDER BY tick, event_index",
         db = state.database,
     );
     let rows = query_rows(state, &sql).await?;
-    Ok(rows
+    let mut events: Vec<_> = rows
         .into_iter()
         .filter_map(|row| {
             Some(ReplayResourceEvent {
@@ -81,13 +82,30 @@ pub(super) async fn load_replay_resources(
                 event_index: number_u32(&row, "event_index")?,
                 kind: string_value(&row, "resource_kind")?,
                 active: number_u32(&row, "active").unwrap_or_default() != 0,
-                position: [
-                    number_f32(&row, "x").unwrap_or_default(),
-                    number_f32(&row, "y").unwrap_or_default(),
-                ],
+                position: [number_f32(&row, "x")?, number_f32(&row, "y")?],
             })
         })
-        .collect())
+        .collect();
+    align_resources(&mut events, map.radius as f32);
+    Ok(events)
+}
+
+// Replay cells in the stored v3 demos use an origin 32 cells (512 units
+// each) above the minimap origin on both axes. Only move an entire track
+// when it lies off-map and the translation puts every event on the map.
+fn align_resources(events: &mut [ReplayResourceEvent], radius: f32) {
+    const OFFSET: f32 = 16_384.0;
+    let inside =
+        |position: [f32; 2], origin: f32| position.iter().all(|v| (v - origin).abs() <= radius);
+    if radius > 0.0
+        && events
+            .iter()
+            .all(|e| !inside(e.position, 0.0) && inside(e.position, OFFSET))
+    {
+        for event in events {
+            event.position = event.position.map(|v| v - OFFSET);
+        }
+    }
 }
 
 pub(crate) async fn get_positions(
@@ -370,6 +388,22 @@ mod tests {
         let json = serde_json::to_value(event).unwrap();
 
         assert_eq!(json["position_key"], "team1_tier1_1");
+    }
+
+    #[test]
+    fn replay_cells_share_the_player_origin_without_double_shifting() {
+        let mut events = [ReplayResourceEvent {
+            t: 120.03125,
+            entity_index: 3298,
+            event_index: 0,
+            kind: "neutral".into(),
+            active: true,
+            position: [14996.0, 17184.0],
+        }];
+        align_resources(&mut events, 10752.0);
+        assert_eq!(events[0].position, [-1388.0, 800.0]);
+        align_resources(&mut events, 10752.0);
+        assert_eq!(events[0].position, [-1388.0, 800.0]);
     }
 
     #[test]
