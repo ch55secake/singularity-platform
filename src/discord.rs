@@ -37,6 +37,7 @@ use crate::discord_live::{
 use crate::live::CANCELLED_WITHIN_SECONDS;
 
 mod panels;
+mod tracking;
 
 const DEFAULT_API_URL: &str = "http://127.0.0.1:8080/api";
 const DEFAULT_WEB_URL: &str = "http://127.0.0.1";
@@ -90,6 +91,8 @@ struct ApiMatchEvent {
 /// A match that a collector reported starting or ending.
 #[derive(Debug, Clone, Deserialize)]
 struct ApiLiveMatch {
+    #[serde(default)]
+    salts_stored: bool,
     match_id: u64,
     #[serde(default)]
     started_at: Option<u64>,
@@ -387,7 +390,13 @@ impl ApiClient {
     }
 
     async fn get_url<T: DeserializeOwned>(&self, url: String) -> Result<T, ApiError> {
-        let mut request = self.http.get(url);
+        self.request(self.http.get(url)).await
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> Result<T, ApiError> {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
@@ -416,8 +425,12 @@ impl ApiClient {
     /// The live report list sits at the platform root, outside `/api`, so the
     /// web app's proxy never serves its account IDs to browsers.
     async fn list_live(&self, since: u64) -> Result<Vec<ApiLiveMatch>, ApiError> {
-        let root = self.base_url.strip_suffix("/api").unwrap_or(&self.base_url);
-        self.get_url(format!("{root}/live?since={since}")).await
+        self.get_url(format!("{}/live?since={since}", self.root()))
+            .await
+    }
+
+    fn root(&self) -> &str {
+        self.base_url.strip_suffix("/api").unwrap_or(&self.base_url)
     }
 
     async fn get_match(&self, identifier: &str) -> Result<ApiMatchDetail, ApiError> {
@@ -806,11 +819,22 @@ impl EventHandler for Handler {
         let Interaction::Command(command) = interaction else {
             return;
         };
-        if let Err(error) = command.defer(&context.http).await {
+        let tracking = tracking::is_command(&command.data.name);
+        let deferred = if tracking {
+            command.defer_ephemeral(&context.http).await
+        } else {
+            command.defer(&context.http).await
+        };
+        if let Err(error) = deferred {
             warn!(%error, "Discord interaction could not be deferred");
             return;
         }
-        let reply = match self.service.handle_command(&command).await {
+        let result = if tracking {
+            tracking::handle(&self.service, &command).await
+        } else {
+            self.service.handle_command(&command).await
+        };
+        let reply = match result {
             Ok(reply) => reply,
             Err(error) => Reply::Text(error.to_string()),
         };
@@ -1814,7 +1838,7 @@ fn format_thousands(value: u32) -> String {
 }
 
 fn command_definitions() -> Vec<CreateCommand> {
-    vec![
+    let mut commands = vec![
         CreateCommand::new("session").description("Show the group's current record and streak"),
         CreateCommand::new("link")
             .description("Link your Steam profile or account ID")
@@ -1875,7 +1899,9 @@ fn command_definitions() -> Vec<CreateCommand> {
                     .add_string_choice("Last 50", "last_50")
                     .required(false),
             ),
-    ]
+    ];
+    commands.extend(tracking::commands());
+    commands
 }
 
 fn string_option(options: &[ResolvedOption<'_>], name: &str) -> Option<String> {
@@ -2202,6 +2228,7 @@ mod tests {
     #[test]
     fn lifecycle_separates_long_games_from_delayed_results() {
         let mut report = ApiLiveMatch {
+            salts_stored: false,
             match_id: 7,
             started_at: Some(100),
             ended_at: None,
@@ -2228,6 +2255,7 @@ mod tests {
     #[test]
     fn short_lobbies_count_as_cancelled() {
         let report = |ended_at| ApiLiveMatch {
+            salts_stored: false,
             match_id: 1,
             started_at: Some(1_000),
             ended_at,
@@ -2290,6 +2318,7 @@ mod tests {
     #[test]
     fn match_found_names_each_linked_player_once() {
         let report = ApiLiveMatch {
+            salts_stored: false,
             match_id: 42,
             started_at: Some(1),
             ended_at: None,

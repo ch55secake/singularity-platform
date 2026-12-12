@@ -47,6 +47,22 @@ pub(crate) struct LiveStore {
 }
 
 impl LiveMatch {
+    pub(super) fn request_refresh(&mut self, now: u64) -> &'static str {
+        if self.cancelled() || now.saturating_sub(self.first_seen) >= RETENTION_SECONDS {
+            return "expired";
+        }
+        if self.salts_stored {
+            return "stored";
+        }
+        if self.ended_at.is_none() {
+            return "unconfirmed";
+        }
+        // Only shorten per-game backoff. The worker still owns the shared
+        // cooldown, Retry-After, initial grace period and spool deduplication.
+        self.next_attempt_at = self.next_attempt_at.min(now);
+        "queued"
+    }
+
     fn apply(&mut self, line: &LogLine) {
         if self.first_seen == 0 || line.at < self.first_seen {
             self.first_seen = line.at;
@@ -224,6 +240,28 @@ mod tests {
         assert_eq!(live.account_ids, BTreeSet::from([1, 2]));
         assert_eq!(store.recent(1_000).len(), 1);
         assert!(store.recent(3_000).is_empty());
+    }
+
+    #[test]
+    fn manual_refresh_only_accelerates_eligible_ended_games() {
+        let mut game = LiveMatch {
+            first_seen: 1000,
+            started_at: Some(1000),
+            next_attempt_at: 8000,
+            ..LiveMatch::default()
+        };
+        assert_eq!(game.request_refresh(4000), "unconfirmed");
+        assert_eq!(game.next_attempt_at, 8000);
+        game.ended_at = Some(1100);
+        assert_eq!(game.request_refresh(4000), "expired");
+        game.ended_at = Some(4000);
+        assert_eq!(game.request_refresh(4010), "queued");
+        assert!(!game.wants_salts(4059));
+        assert!(game.wants_salts(4060));
+        game.salts_stored = true;
+        assert_eq!(game.request_refresh(4070), "stored");
+        assert!(!game.wants_salts(4070));
+        assert_eq!(game.request_refresh(1000 + RETENTION_SECONDS), "expired");
     }
 
     #[test]

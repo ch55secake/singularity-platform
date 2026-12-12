@@ -36,6 +36,8 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Mutex};
 use tracing::info;
 
+mod worker_status;
+
 const DEFAULT_BIND: &str = "0.0.0.0:8080";
 const DEFAULT_SPOOL: &str = "data/salts.jsonl";
 const DEFAULT_CREDENTIALS: &str = "data/collectors.json";
@@ -73,9 +75,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = command {
         return match command {
             Command::Credentials(command) => credentials::run_command(command).await,
-            Command::MetadataWorker => metadata::run().await,
-            Command::MetadataParser => parser::run().await,
-            Command::ReplayWorker => replay::run().await,
+            Command::MetadataWorker => worker_status::run("metadata", metadata::run()).await,
+            Command::MetadataParser => worker_status::run("parser", parser::run()).await,
+            Command::ReplayWorker => worker_status::run("replay", replay::run()).await,
             Command::AssetsSync => assets::run().await,
             Command::DiscordBot => discord::run().await,
         };

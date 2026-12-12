@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
@@ -97,4 +97,35 @@ pub(crate) async fn list(
         .since
         .unwrap_or_else(|| now_seconds().saturating_sub(DEFAULT_LIST_SECONDS));
     Ok(Json(state.live.lock().await.recent(since)))
+}
+
+pub(crate) async fn refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Result<Json<&'static str>, (StatusCode, Json<ErrorBody>)> {
+    if !state.read_api.requires_token() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(ErrorBody {
+                error: "refresh requires authentication",
+            }),
+        ));
+    }
+    read_api::authorize(&headers, &state.read_api)?;
+    if !super::worker::enabled() {
+        return Ok(Json("disabled"));
+    }
+    let mut store = state.live.lock().await;
+    Ok(Json(store.matches.get_mut(&id).map_or("unknown", |game| {
+        game.request_refresh(now_seconds())
+    })))
+}
+
+pub(crate) async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<std::collections::BTreeMap<String, u64>>, (StatusCode, Json<ErrorBody>)> {
+    read_api::authorize(&headers, &state.read_api)?;
+    Ok(Json(crate::worker_status::last_passes().await))
 }
