@@ -283,7 +283,8 @@ Opposing games count neither as playing together nor playing apart. Both
 commands accept a configured member name, linked Discord name or Steam ID.
 
 `/hero` ranks favourite picks by games and strongest picks by win rate
-with at least five games. `/hero hero:Vyper` gives overall and last-five
+with at least five games. Rising and falling picks compare the last five
+games to the previous five on each hero. `/hero hero:Vyper` gives overall and last-five
 stats. `/form last:10` compares two consecutive windows of 5, 10 or 20
 games, optionally on one hero. Both use your linked account unless `player`
 is supplied. Results are private.

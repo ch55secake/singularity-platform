@@ -135,10 +135,13 @@ pub(super) async fn handle(
                 ));
             }
         }
-        let title = hero.map_or_else(
-            || data.name.clone(),
-            |h| format!("{} · {}", data.name, safe_embed_text(&h, 40)),
-        );
+        let title = if let Some(game) = data.games.first()
+            && data.games.iter().all(|g| g.hero == game.hero)
+        {
+            format!("{} · {}", data.name, safe_embed_text(&game.hero, 40))
+        } else {
+            data.name
+        };
         let embed = if command.data.name == "form" {
             form(
                 &data.games,
@@ -228,6 +231,39 @@ fn mastery(games: &[Game]) -> CreateEmbed {
     heroes.sort_by_key(|(_, games)| std::cmp::Reverse(games.len()));
     let mut embed =
         CreateEmbed::new().description(format!("{} games · {} heroes", games.len(), heroes.len()));
+    let trends = heroes
+        .iter()
+        .filter(|(_, results)| results.len() >= 10)
+        .filter_map(|(hero, results)| {
+            let wins = |games: &[bool]| games.iter().filter(|won| **won).count() as i32;
+            let change = (wins(&results[..5]) - wins(&results[5..10])) * 20;
+            (change != 0).then_some((change, hero))
+        });
+    let mut changes = Vec::new();
+    for (label, entry) in [
+        (
+            "Rising",
+            trends.clone().filter(|(d, _)| *d > 0).max_by_key(|v| v.0),
+        ),
+        (
+            "Falling",
+            trends.filter(|(d, _)| *d < 0).min_by_key(|v| v.0),
+        ),
+    ] {
+        if let Some((delta, hero)) = entry {
+            changes.push(format!(
+                "{label} · {} · {delta:+} pp",
+                safe_embed_text(hero, 40)
+            ));
+        }
+    }
+    if !changes.is_empty() {
+        embed = embed.field(
+            "Win rate · last 5 vs previous 5 per hero",
+            changes.join("\n"),
+            false,
+        );
+    }
     if heroes.len() == 1 {
         return embed
             .field("All games", summary(games), true)
@@ -422,6 +458,28 @@ fn duo(a: &History, b: &History) -> CreateEmbed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mastery_compares_each_hero_independently_after_ten_games() {
+        let mut games = Vec::new();
+        for i in 0..10 {
+            for (hero, won) in [("Haze", i < 5), ("Vyper", i >= 5), ("Mina", i < 5)] {
+                if hero == "Mina" && i == 9 {
+                    continue;
+                }
+                games.push(Game {
+                    hero: hero.into(),
+                    winner: u32::from(!won),
+                    ..Game::default()
+                });
+            }
+        }
+        let data = serde_json::to_value(mastery(&games)).unwrap();
+        assert_eq!(
+            data["fields"][0]["value"],
+            "Rising · Haze · +100 pp\nFalling · Vyper · -100 pp"
+        );
+    }
 
     #[test]
     fn form_uses_two_full_non_overlapping_windows() {
