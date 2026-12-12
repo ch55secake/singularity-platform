@@ -27,13 +27,13 @@ pub(crate) use worker::fetch_salts;
 const RETENTION_SECONDS: u64 = 24 * 60 * 60;
 /// The default window for `GET /live`.
 const DEFAULT_LIST_SECONDS: u64 = 6 * 60 * 60;
-/// Give the local Steam cache an hour to expose the match salts before falling back.
-const AFTER_END_SECONDS: u64 = 60 * 60;
+/// Give the local Steam cache a minute after a reported end before falling back.
+const AFTER_END_SECONDS: u64 = 60;
 /// A lobby destroyed this soon after it formed was cancelled (someone failed
 /// to load in), so there is no match to fetch.
 pub(crate) const CANCELLED_WITHIN_SECONDS: u64 = 5 * 60;
-/// Without an end report, assume a match is over this long after it started.
-const ASSUMED_LENGTH_SECONDS: u64 = 45 * 60;
+/// Without an end report, avoid spending shared lookups on games still in progress.
+const UNCONFIRMED_FALLBACK_SECONDS: u64 = 105 * 60;
 /// Stop asking for a match's salts this long after it was first reported.
 const GIVE_UP_SECONDS: u64 = 4 * 60 * 60;
 

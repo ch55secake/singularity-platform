@@ -282,14 +282,12 @@ kept for a day. `GET /live` needs the read token and returns the reported
 matches with their start and end times and reporting account IDs (default: the
 last six hours).
 
-When `SINGULARITY_FETCH_SALTS` is enabled, one hour after a reported match ends
-the platform falls back to asking the community API for its salts
-(`/v1/matches/{match_id}/salts`) and appends them to the spool. This gives the
-local collector time to find the URLs in Steam's cache; it watches for
-filesystem changes and rescans the cache every five minutes.
-Without an end report, the platform assumes the match ended 45 minutes after it
-started, then waits the same one-hour grace period. Matches the collectors
-already sent are skipped. The community API fetches unknown salts from Steam at
+When `SINGULARITY_FETCH_SALTS` is enabled, matches become eligible for a
+community API lookup (`/v1/matches/{match_id}/salts`) one minute after a
+reported end. The worker checks every 30 seconds and skips matches whose
+metadata salts the collectors already sent. Without an end report, the worker
+waits 105 minutes from the first report to avoid querying games still in progress.
+The community API fetches unknown salts from Steam at
 10 per 30 minutes per IP, so requests are spaced at least three minutes apart,
 back off per match from 3 to 15 minutes, honour `Retry-After`, and stop four
 hours after the first report.

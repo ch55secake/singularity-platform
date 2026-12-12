@@ -12,8 +12,8 @@ use tokio::{
 use crate::now_seconds;
 
 use super::{
-    AFTER_END_SECONDS, ASSUMED_LENGTH_SECONDS, CANCELLED_WITHIN_SECONDS, GIVE_UP_SECONDS,
-    LiveEvent, RETENTION_SECONDS,
+    AFTER_END_SECONDS, CANCELLED_WITHIN_SECONDS, GIVE_UP_SECONDS, LiveEvent, RETENTION_SECONDS,
+    UNCONFIRMED_FALLBACK_SECONDS,
 };
 
 /// One line of the live report log.
@@ -66,7 +66,7 @@ impl LiveMatch {
     pub(super) fn salts_due_at(&self) -> u64 {
         let due = match self.ended_at {
             Some(ended) => ended + AFTER_END_SECONDS,
-            None => self.first_seen + ASSUMED_LENGTH_SECONDS + AFTER_END_SECONDS,
+            None => self.first_seen + UNCONFIRMED_FALLBACK_SECONDS,
         };
         due.max(self.next_attempt_at)
     }
@@ -193,14 +193,12 @@ mod tests {
             ..LiveMatch::default()
         };
         assert!(!live.wants_salts(1_500));
-        // No end report: assume the match ends after 45 minutes, then wait an hour.
-        assert!(!live.wants_salts(1_000 + ASSUMED_LENGTH_SECONDS + 60 * 60 - 1));
-        assert!(live.wants_salts(1_000 + ASSUMED_LENGTH_SECONDS + 60 * 60));
+        assert!(!live.wants_salts(1_000 + 105 * 60 - 1));
+        assert!(live.wants_salts(1_000 + 105 * 60));
 
         live.ended_at = Some(2_000);
-        assert!(!live.wants_salts(2_030));
-        assert!(!live.wants_salts(2_000 + 60 * 60 - 1));
-        assert!(live.wants_salts(2_000 + 60 * 60));
+        assert!(!live.wants_salts(2_059));
+        assert!(live.wants_salts(2_060));
 
         live.next_attempt_at = 7_000;
         assert!(!live.wants_salts(6_000));
@@ -208,7 +206,7 @@ mod tests {
 
         assert!(!live.wants_salts(1_000 + GIVE_UP_SECONDS));
         live.salts_stored = true;
-        assert!(!live.wants_salts(3_000));
+        assert!(!live.wants_salts(7_000));
     }
 
     #[test]
