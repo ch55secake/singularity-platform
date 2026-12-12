@@ -7,7 +7,7 @@ use serenity::all::{
     ComponentInteraction, ComponentInteractionDataKind, CreateActionRow, CreateButton, CreateEmbed,
     CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditInteractionResponse, Http,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write};
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Purchase {
@@ -39,36 +39,40 @@ struct LaneSouls {
     net_worth: Option<u32>,
 }
 
+const MORE: [(&str, &str); 9] = [
+    ("scoreboard", "Scoreboard"),
+    ("builds", "Item builds"),
+    ("lanes", "Lane snapshots"),
+    ("teams", "Team stats"),
+    ("aim", "Accuracy"),
+    ("awards", "Match awards"),
+    ("rematches", "Rematch history"),
+    ("previous", "Previous match"),
+    ("next", "Next match"),
+];
+
 pub(super) fn buttons(uuid: &str, web: &str) -> Vec<CreateActionRow> {
     let button =
         |id: &str, label: &str| CreateButton::new(format!("match:{id}:{uuid}")).label(label);
-    let panels = [
-        ("scoreboard", "Scoreboard"),
-        ("builds", "Builds"),
-        ("lanes", "Lanes"),
-        ("awards", "Awards"),
-        ("card", "Scorecard"),
-    ];
+    let options = MORE
+        .into_iter()
+        .map(|(id, label)| CreateSelectMenuOption::new(label, id))
+        .collect();
     let url = format!("{}/m/{uuid}", web.trim_end_matches('/'));
     vec![
-        CreateActionRow::Buttons(
-            panels
-                .into_iter()
-                .map(|(id, label)| button(id, label))
-                .collect(),
-        ),
         CreateActionRow::Buttons(vec![
-            button("teams", "Team stats"),
-            button("aim", "Accuracy"),
-            CreateButton::new_link(url).label("Website"),
+            button("card", "Scorecard").style(serenity::all::ButtonStyle::Primary),
+            button("personal", "My stats"),
             button("replay", "Replay"),
+            CreateButton::new_link(url).label("Website"),
         ]),
-        CreateActionRow::Buttons(vec![
-            button("previous", "← Previous"),
-            button("next", "Next →"),
-            button("personal", "My performance"),
-            button("rematches", "Rematch history"),
-        ]),
+        CreateActionRow::SelectMenu(
+            CreateSelectMenu::new(
+                format!("match:more:{uuid}"),
+                CreateSelectMenuKind::String { options },
+            )
+            .placeholder("Scoreboard, builds & more…"),
+        ),
     ]
 }
 
@@ -85,15 +89,34 @@ pub(super) async fn handle(
     else {
         return Ok(());
     };
-    // Only the selector lives on a private message. Never edit the shared scoreboard.
-    let slot = match (&click.data.kind, panel) {
+    // Only player pickers update an existing private message. The shared menu
+    // and buttons (including those on earlier posts) always open a new one.
+    let (panel, slot) = match (&click.data.kind, panel) {
+        (ComponentInteractionDataKind::StringSelect { values }, "more") => {
+            click.defer_ephemeral(http).await?;
+            let choice = values.first().map(String::as_str).unwrap_or_default();
+            let Some((id, _)) = MORE.iter().find(|(id, _)| *id == choice) else {
+                click
+                    .edit_response(
+                        http,
+                        EditInteractionResponse::new()
+                            .content("Choose a match detail from the menu."),
+                    )
+                    .await?;
+                return Ok(());
+            };
+            (*id, None)
+        }
         (ComponentInteractionDataKind::StringSelect { values }, "player" | "replay-player") => {
             click.defer(http).await?;
-            values.first().and_then(|value| value.parse::<u32>().ok())
+            (
+                panel,
+                values.first().and_then(|value| value.parse::<u32>().ok()),
+            )
         }
         (ComponentInteractionDataKind::Button, _) => {
             click.defer_ephemeral(http).await?;
-            None
+            (panel, None)
         }
         _ => return Ok(()),
     };
@@ -317,7 +340,7 @@ async fn render(
             "builds" | "player" => return Ok(builds(&detail, slot)),
             "teams" => ("Team stats", teams(players)),
             "awards" => ("Match awards", awards(players)),
-            "aim" => ("Accuracy", aim(players)),
+            "aim" => return Ok(player_report(&detail, None).await),
             "lanes" => {
                 let stats: Lanes = api
                     .get(&format!(
@@ -325,7 +348,7 @@ async fn render(
                         super::identifier_segment(&detail.uuid)
                     ))
                     .await?;
-                ("Lane snapshots", lanes(players, &stats))
+                return Ok(player_report(&detail, Some(&stats)).await);
             }
             _ => return Ok(response.content("This button is no longer supported.")),
         };
@@ -439,9 +462,9 @@ fn awards(players: &[ApiDetailPlayer]) -> String {
             let winners = players
                 .iter()
                 .filter(|p| stat(p) == best)
-                .map(|p| safe_embed_text(&p.hero.name, 24))
+                .map(name)
                 .collect::<Vec<_>>();
-            rows.push(format!("**{label} · {best}**\n{}", winners.join(", ")));
+            rows.push(format!("{label} · **{best}** · {}", winners.join(", ")));
         }
     };
     award("Most kills", |p| p.kills);
@@ -449,7 +472,129 @@ fn awards(players: &[ApiDetailPlayer]) -> String {
     award("Top hero damage", |p| p.hero_damage);
     award("Most healing", |p| p.healing);
     award("Most souls", |p| p.souls);
-    rows.join("\n\n")
+    rows.join("\n")
+}
+
+async fn player_report(detail: &ApiMatchDetail, stats: Option<&Lanes>) -> EditInteractionResponse {
+    let (title, body) = match stats {
+        Some(lanes_data) => ("Lane snapshots", lanes(&detail.players, lanes_data)),
+        None => ("Accuracy", aim(&detail.players)),
+    };
+    let heading = format!("{title} · {}", detail.match_id);
+    let response = EditInteractionResponse::new();
+    // Preserve the numbers for screen readers and fall back to the text panel
+    // if the description won't fit or both chart renderers are occupied.
+    if body.encode_utf16().count() <= 1024
+        && let Some(image) = super::scorecard::chart(player_chart(detail, stats)).await
+    {
+        return response
+            .content(format!("**{heading}**"))
+            .new_attachment(image.description(body));
+    }
+    response.embed(CreateEmbed::new().title(heading).description(body))
+}
+
+fn player_chart(detail: &ApiMatchDetail, stats: Option<&Lanes>) -> String {
+    use super::scorecard::escape;
+
+    let mut players: Vec<_> = detail.players.iter().collect();
+    if stats.is_some() {
+        players.sort_by_key(|p| (p.assigned_lane, p.team));
+    } else {
+        players.sort_by_key(|p| p.team);
+    }
+    let peak = stats
+        .into_iter()
+        .flat_map(|s| &s.players)
+        .filter(|s| s.snapshot_time_s.is_some())
+        .filter_map(|s| s.souls.net_worth)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut svg = super::charts::canvas(92 + 63 * players.len());
+    let headings = if stats.is_some() {
+        ["Lane", "Player", "Net worth", "Time", "Damage", "Denies"]
+    } else {
+        [
+            "Team",
+            "Player",
+            "Accuracy",
+            "Hits / shots",
+            "Hero hits",
+            "Crits",
+        ]
+    };
+    for (x, label) in [54, 181, 434, 639, 783, 886].into_iter().zip(headings) {
+        write!(svg, r##"<text x="{x}" y="43" text-anchor="middle" font-size="19" fill="#b5c3dd">{label}</text>"##).unwrap();
+    }
+    for (index, p) in players.iter().enumerate() {
+        let y = 68 + 63 * index;
+        let colour = if p.team == 0 { "#ffb46b" } else { "#77c6ff" };
+        let (group, value, fraction, columns) = if let Some(lanes) = stats {
+            let snapshot = lanes
+                .players
+                .iter()
+                .find(|s| s.slot == p.slot && s.snapshot_time_s.is_some());
+            let worth = snapshot.and_then(|s| s.souls.net_worth);
+            (
+                number(p.assigned_lane),
+                number(worth),
+                f64::from(worth.unwrap_or_default()) / f64::from(peak),
+                [
+                    snapshot
+                        .and_then(|s| s.snapshot_time_s)
+                        .map(format_duration)
+                        .unwrap_or_else(|| "—".into()),
+                    number(snapshot.and_then(|s| s.hero_damage)),
+                    number(snapshot.and_then(|s| s.denies)),
+                ],
+            )
+        } else {
+            let a = &p.aim;
+            let shots = a.shots_hit + a.shots_missed;
+            let rate = accuracy(p);
+            (
+                if p.team == 0 { "HK" } else { "AM" }.to_owned(),
+                if shots == 0 {
+                    "—".into()
+                } else {
+                    format!("{:.1}%", rate * 100.)
+                },
+                rate,
+                [
+                    format!("{} / {shots}", a.shots_hit),
+                    a.hero_hits.to_string(),
+                    a.hero_crits.to_string(),
+                ],
+            )
+        };
+        let width = (fraction * 156.).round() as usize;
+        let hero = escape(&p.hero.name, 15);
+        let background = if index % 2 == 0 { "#182131" } else { "#101622" };
+        write!(svg, r##"<g transform="translate(0 {y})">
+            <rect width="940" height="63" fill="{background}"/>
+            <rect x="12" y="12" width="5" height="39" rx="2" fill="{colour}"/>
+            <text x="54" y="39" text-anchor="middle" fill="{colour}">{group}</text>
+            <rect x="295" y="23" width="156" height="16" rx="5" fill="#2a384e"/>
+            <rect x="295" y="23" width="{width}" height="16" rx="5" fill="{colour}"/>
+            <text x="540" y="39" text-anchor="end" fill="{colour}" font-weight="bold">{value}</text>"##).unwrap();
+        if let Some(member) = &p.member {
+            let member = escape(&member.name, 13);
+            write!(svg, r##"<text x="102" y="27" font-weight="bold">{member}</text><text x="102" y="51" font-size="18" fill="#b5c3dd">{hero}</text>"##).unwrap();
+        } else {
+            write!(svg, r#"<text x="102" y="39">{hero}</text>"#).unwrap();
+        }
+        for (x, text) in [639, 783, 886].into_iter().zip(columns) {
+            write!(
+                svg,
+                r#"<text x="{x}" y="39" text-anchor="middle">{text}</text>"#
+            )
+            .unwrap();
+        }
+        svg.push_str("</g>");
+    }
+    svg.push_str("</svg>");
+    svg
 }
 
 fn aim(players: &[ApiDetailPlayer]) -> String {
@@ -474,9 +619,12 @@ fn aim(players: &[ApiDetailPlayer]) -> String {
         .join("\n")
 }
 
+fn number(v: Option<u32>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
+}
+
 fn lanes(players: &[ApiDetailPlayer], stats: &Lanes) -> String {
     let mut groups = BTreeMap::<_, Vec<String>>::new();
-    let number = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
     for p in players {
         let label = format!("{} {}", if p.team == 0 { "🟠" } else { "🔵" }, name(p));
         let row = match stats
@@ -538,6 +686,36 @@ mod tests {
                 assert_eq!(json["embeds"].as_array().unwrap().len(), 2);
                 continue;
             }
+            if matches!(panel, "aim" | "lanes") {
+                let alt = json["attachments"][0]["description"].as_str().unwrap();
+                assert!(alt.contains(if panel == "lanes" {
+                    "denies"
+                } else {
+                    "hero crits"
+                }));
+                if let Ok(dir) = std::env::var("SINGULARITY_PREVIEW_DIR") {
+                    let detail = api.get_match(&uuid).await.unwrap();
+                    let stats = if panel == "lanes" {
+                        Some(
+                            api.get(&format!("matches/{uuid}/lane-stats"))
+                                .await
+                                .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                    let image =
+                        super::super::scorecard::chart(player_chart(&detail, stats.as_ref()))
+                            .await
+                            .unwrap();
+                    std::fs::write(
+                        std::path::Path::new(&dir).join(format!("{panel}.png")),
+                        image.data,
+                    )
+                    .unwrap();
+                }
+                continue;
+            }
             let embed = &json["embeds"][0];
             if panel.starts_with("replay") {
                 let menu = &json["components"][0]["components"][0];
@@ -568,8 +746,6 @@ mod tests {
                     true
                 );
                 assert!(body.contains('`'));
-            } else if panel == "lanes" {
-                assert!(body.contains("denies"));
             }
             println!("{}: {} chars", embed["title"], body.len());
         }
