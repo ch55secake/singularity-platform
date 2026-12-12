@@ -25,13 +25,15 @@ use serenity::{
 use tokio::{
     fs::{self, OpenOptions},
     io::AsyncWriteExt,
-    sync::Mutex,
+    sync::{Mutex, Notify, oneshot},
     time::interval,
 };
 use tracing::{info, warn};
 
 use crate::discord_format::{TEAM_COLOURS, safe_embed_text};
-use crate::discord_live::{BROADCAST_LOOKUP_INTERVAL, LiveScout, TEAM_NAMES, live_heading};
+use crate::discord_live::{
+    ActiveMatch, BROADCAST_LOOKUP_INTERVAL, LiveScout, TEAM_NAMES, live_heading,
+};
 use crate::live::CANCELLED_WITHIN_SECONDS;
 
 mod panels;
@@ -47,7 +49,7 @@ const STEAM64_BASE: u64 = 76561197960265728;
 // Live match IDs remembered so each live match is posted once.
 const LIVE_POSTED_LIMIT: usize = 200;
 // How often the bot checks for matches that collectors reported starting.
-const REPORTED_POLL_INTERVAL: Duration = Duration::from_secs(20);
+const REPORTED_POLL_INTERVAL: Duration = Duration::from_secs(5);
 // Keep failed lobby lookups pending, but stay within the broadcast API's
 // six-lookups-per-hour limit even when it does not return Retry-After.
 const BROADCAST_RETRY_DELAY: Duration = BROADCAST_LOOKUP_INTERVAL;
@@ -222,6 +224,8 @@ struct Service {
     http: Arc<Mutex<Option<Arc<Http>>>>,
     // Live matches being looked up, so the two live sources don't both post one.
     live_in_flight: Mutex<HashSet<u64>>,
+    feed_waiters: Mutex<HashMap<u64, FeedWaiter>>,
+    refresh_feed: Notify,
 }
 
 struct Handler {
@@ -234,9 +238,22 @@ enum Reply {
     Post(Post),
 }
 
-enum ReportedPostResult {
-    Complete,
-    Retry(Duration),
+struct FeedWaiter {
+    accounts: Vec<u32>,
+    sender: oneshot::Sender<ActiveMatch>,
+}
+
+// A placeholder already counts as posted, so route its lobby before the
+// ordinary feed deduplication check. Never match by account alone.
+fn deliver_lobby(waiters: &mut HashMap<u64, FeedWaiter>, active: &ActiveMatch) -> bool {
+    if !active.has_teams() {
+        return false;
+    }
+    if let Some(waiter) = waiters.remove(&active.match_id) {
+        let _ = waiter.sender.send(active.clone());
+        return true;
+    }
+    false
 }
 
 /// Message text plus embeds.
@@ -265,6 +282,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         state,
         http: Arc::new(Mutex::new(None)),
         live_in_flight: Mutex::new(HashSet::new()),
+        feed_waiters: Mutex::new(HashMap::new()),
+        refresh_feed: Notify::new(),
     });
 
     let mut client = DiscordClient::builder(&config.token, GatewayIntents::empty())
@@ -837,8 +856,12 @@ async fn poll_live_matches(service: Arc<Service>) {
         "Discord live match posts enabled"
     );
     let mut ticker = interval(live.poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            _ = ticker.tick() => {},
+            _ = service.refresh_feed.notified() => ticker.reset(),
+        }
         if let Err(error) = service.poll_live_once(live).await {
             warn!(%error, "Discord live match poll failed");
         }
@@ -850,23 +873,25 @@ impl Service {
         let Some(http) = self.http.lock().await.clone() else {
             return Ok(());
         };
-        let linked = {
-            let state = self.state.lock().await;
-            state
-                .file
-                .links
-                .iter()
-                .filter_map(|(user_id, link)| Some((link.account_id, user_id.parse::<u64>().ok()?)))
-                .collect::<HashMap<_, _>>()
-        };
-        if linked.is_empty() {
+        let linked = Self::linked_accounts(&*self.state.lock().await);
+        let mut account_ids = linked.keys().copied().collect::<Vec<_>>();
+        for waiter in self.feed_waiters.lock().await.values() {
+            account_ids.extend_from_slice(&waiter.accounts);
+        }
+        if account_ids.is_empty() {
             return Ok(());
         }
-        let account_ids = linked.keys().copied().collect::<Vec<_>>();
-        let matches = live
+        account_ids.sort_unstable();
+        account_ids.dedup();
+        let mut matches = live
             .active_matches(&account_ids)
             .await
             .map_err(|error| error.to_string())?;
+        // Release all pending lookups before doing slower per-player scouting.
+        {
+            let mut waiters = self.feed_waiters.lock().await;
+            matches.retain(|active| !deliver_lobby(&mut waiters, active));
+        }
         for active in matches {
             let has_linked = active
                 .players
@@ -888,15 +913,16 @@ impl Service {
                 .content(live_heading(&active, ""))
                 .embeds(post.embeds)
                 .allowed_mentions(CreateAllowedMentions::new());
-            let sent = self
-                .service_send_message(&http, message)
-                .await
-                .map_err(|error| error.to_string());
-            if sent.is_ok() {
+            let result = async {
+                self.service_send_message(&http, message).await?;
                 self.remember_live_post(active.match_id).await?;
+                self.remember_live_friends(active.match_id, post.friends)
+                    .await
             }
+            .await
+            .map_err(|error| error.to_string());
             self.live_in_flight.lock().await.remove(&active.match_id);
-            sent?;
+            result?;
         }
         Ok(())
     }
@@ -1019,6 +1045,8 @@ impl Service {
                 )
             };
             if !fresh {
+                // Dropping the sender cancels any queued or running lookup.
+                self.feed_waiters.lock().await.remove(&report.match_id);
                 if let Some(message_id) = unfilled
                     && let Err(error) = self.finish_expired_live_post(&report, message_id).await
                 {
@@ -1026,7 +1054,7 @@ impl Service {
                 }
                 continue;
             }
-            if (posted && unfilled.is_none()) || retry_after.is_some_and(|at| at > now) {
+            if unfilled.is_none() && (posted || retry_after.is_some_and(|at| at > now)) {
                 continue;
             }
             if !self.live_in_flight.lock().await.insert(report.match_id) {
@@ -1036,20 +1064,15 @@ impl Service {
             tokio::spawn(async move {
                 let match_id = report.match_id;
                 let result = service
-                    .post_reported(report, unfilled)
+                    .post_reported(report, unfilled, retry_after)
                     .await
                     .map_err(|error| error.to_string());
-                match result {
-                    Ok(ReportedPostResult::Complete) => {}
-                    Ok(ReportedPostResult::Retry(delay)) => {
-                        service.schedule_live_retry(match_id, delay).await;
-                    }
-                    Err(message) => {
-                        warn!(match_id, error = %message, "Reported live match could not be posted");
-                        service
-                            .schedule_live_retry(match_id, BROADCAST_RETRY_DELAY)
-                            .await;
-                    }
+                service.feed_waiters.lock().await.remove(&match_id);
+                if let Err(message) = result {
+                    warn!(match_id, error = %message, "Reported live match could not be posted");
+                    service
+                        .schedule_live_retry(match_id, BROADCAST_RETRY_DELAY)
+                        .await;
                 }
                 service.live_in_flight.lock().await.remove(&match_id);
             });
@@ -1057,21 +1080,18 @@ impl Service {
         Ok(())
     }
 
-    /// Reads the teams from the live broadcast, falling back to the watch-tab feed.
-    /// Posts "match found" straight away, then fills the message in with both
-    /// teams once the live broadcast opens (a few minutes into the match),
-    /// falling back to the watch-tab feed.
-    /// `existing` is a "match found" post left unfinished by a restart.
+    /// Race the shared watch-tab poll against the broadcast for one placeholder.
     async fn post_reported(
         &self,
         report: ApiLiveMatch,
         existing: Option<u64>,
-    ) -> Result<ReportedPostResult, Box<dyn std::error::Error>> {
+        retry_after: Option<u64>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let Some(live) = self.live.as_ref() else {
-            return Ok(ReportedPostResult::Complete);
+            return Ok(());
         };
         let Some(http) = self.http.lock().await.clone() else {
-            return Ok(ReportedPostResult::Complete);
+            return Ok(());
         };
         let linked = Self::linked_accounts(&*self.state.lock().await);
         let message_id = if let Some(message_id) = existing {
@@ -1112,47 +1132,42 @@ impl Service {
             message.id
         };
 
-        let lookup = live
-            .broadcast_players(report.match_id, report.started_at)
+        let (sender, receiver) = oneshot::channel();
+        self.feed_waiters.lock().await.insert(
+            report.match_id,
+            FeedWaiter {
+                accounts: report.account_ids.clone(),
+                sender,
+            },
+        );
+        self.refresh_feed.notify_one();
+        let Some(active) = self
+            .lookup_lobby(live, &report, retry_after, receiver)
+            .await
+        else {
+            return Ok(());
+        };
+        self.feed_waiters.lock().await.remove(&report.match_id);
+        let names = Self::linked_names(&*self.state.lock().await);
+        let post = live
+            .scout(&active, &linked, &names, &report.account_ids)
             .await;
-        let active = match lookup {
-            Ok(active) => Some(active),
-            Err(error) => {
-                warn!(match_id = report.match_id, %error, "Live broadcast lookup failed; trying the watch-tab feed");
-                let active = live
-                    .active_matches(&report.account_ids)
-                    .await
-                    .ok()
-                    .and_then(|feed| {
-                        feed.into_iter()
-                            .find(|active| active.match_id == report.match_id)
-                    });
-                if active.is_none() && error.retryable_error() {
-                    return Ok(ReportedPostResult::Retry(broadcast_retry_delay(
-                        error.retry_after(),
-                    )));
-                }
-                active
-            }
-        };
-        let edit = match active {
-            Some(active) => {
-                let names = Self::linked_names(&*self.state.lock().await);
-                let post = live
-                    .scout(&active, &linked, &names, &report.account_ids)
-                    .await;
-                self.remember_live_friends(report.match_id, post.friends)
-                    .await?;
-                EditMessage::new()
-                    .content(live_heading(&active, &players_text(&report, &linked)))
-                    .embeds(post.embeds)
-                    .allowed_mentions(CreateAllowedMentions::new())
-            }
-            None => EditMessage::new().content(format!(
-                "{}\nCouldn't read the lobby for this match.",
-                match_found_text(&report, &linked)
-            )),
-        };
+        if !self
+            .state
+            .lock()
+            .await
+            .file
+            .live_unfilled
+            .contains(&report.match_id)
+        {
+            return Ok(());
+        }
+        self.remember_live_friends(report.match_id, post.friends)
+            .await?;
+        let edit = EditMessage::new()
+            .content(live_heading(&active, &players_text(&report, &linked)))
+            .embeds(post.embeds)
+            .allowed_mentions(CreateAllowedMentions::new());
         self.config
             .channel_id
             .edit_message(&http, message_id, edit)
@@ -1162,7 +1177,54 @@ impl Service {
         state.file.live_retry_after.remove(&report.match_id);
         state.save().await?;
         info!(match_id = report.match_id, "Posted reported live match");
-        Ok(ReportedPostResult::Complete)
+        Ok(())
+    }
+
+    async fn lookup_lobby(
+        &self,
+        live: &LiveScout,
+        report: &ApiLiveMatch,
+        retry_after: Option<u64>,
+        mut feed: oneshot::Receiver<ActiveMatch>,
+    ) -> Option<ActiveMatch> {
+        let mut delay = Duration::from_secs(
+            retry_after
+                .unwrap_or_default()
+                .saturating_sub(now_seconds()),
+        );
+        let expires = report.started_at? + REPORTED_MAX_AGE_SECONDS;
+        let deadline =
+            tokio::time::sleep(Duration::from_secs(expires.saturating_sub(now_seconds())));
+        tokio::pin!(deadline);
+        let mut broadcast_enabled = true;
+        loop {
+            let lookup = async {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                live.broadcast_players(report.match_id, report.started_at)
+                    .await
+            };
+            let error = tokio::select! {
+                biased;
+                _ = &mut deadline => return None,
+                result = &mut feed => {
+                    let active = result.ok()?;
+                    info!(match_id = report.match_id, "Watch-tab feed supplied the lobby");
+                    return Some(active);
+                },
+                result = lookup, if broadcast_enabled => match result {
+                    Ok(active) => return Some(active),
+                    Err(error) => error,
+                },
+            };
+            warn!(match_id = report.match_id, %error, "Broadcast unavailable; watch-tab polling continues");
+            broadcast_enabled = error.retryable_error();
+            if broadcast_enabled {
+                delay = broadcast_retry_delay(error.retry_after());
+                self.schedule_live_retry(report.match_id, delay).await;
+            }
+        }
     }
 
     async fn schedule_live_retry(&self, match_id: u64, delay: Duration) {
@@ -2041,6 +2103,30 @@ mod tests {
         assert!(cancelled(&report(Some(1_078))));
         assert!(!cancelled(&report(Some(1_000 + CANCELLED_WITHIN_SECONDS))));
         assert!(!cancelled(&report(None)));
+    }
+
+    #[test]
+    fn watch_feed_routes_only_the_requested_lobby_once_both_teams_are_visible() {
+        let (sender, mut receiver) = oneshot::channel();
+        let mut waiters = HashMap::from([(
+            7,
+            FeedWaiter {
+                accounts: vec![123],
+                sender,
+            },
+        )]);
+        let mut active: ActiveMatch = serde_json::from_str(
+            r#"{"match_id":8,"players":[{"account_id":123,"team":0},{"account_id":456,"team":1}]}"#,
+        )
+        .unwrap();
+        assert!(!deliver_lobby(&mut waiters, &active));
+        active.match_id = 7;
+        let opponent = active.players.pop().unwrap();
+        assert!(!deliver_lobby(&mut waiters, &active));
+        active.players.push(opponent);
+        assert!(deliver_lobby(&mut waiters, &active));
+        assert_eq!(receiver.try_recv().unwrap().match_id, 7);
+        assert!(!deliver_lobby(&mut waiters, &active));
     }
 
     #[test]
