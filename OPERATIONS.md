@@ -289,8 +289,14 @@ metadata salts the collectors already sent. Without an end report, the worker
 waits 105 minutes from the first report to avoid querying games still in progress.
 The community API fetches unknown salts from Steam at
 10 per 30 minutes per IP, so requests are spaced at least three minutes apart,
-back off per match from 3 to 15 minutes, honour `Retry-After`, and stop four
-hours after the first report.
+back off per match from 3 to 15 minutes and honour `Retry-After`. After four
+hours, unresolved matches retry hourly at lower priority until 24 hours after
+the first report. The live log preserves lookup cooldowns across restarts.
+
+Discord rechecks the previous 24 hours of processed results. A match that
+arrives behind the notification cursor is labelled as recovered and does
+not change the current session streak. On upgrade, results already visible
+behind the old cursor are treated as seen to avoid duplicate notifications.
 
 | Variable | Default | Purpose |
 |---|---|---|

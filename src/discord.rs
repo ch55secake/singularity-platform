@@ -182,6 +182,9 @@ struct LinkedAccount {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StateFile {
+    /// None on upgrade: seed the lookback from the old cursor without reposting.
+    #[serde(default)]
+    processed_matches: Option<BTreeMap<u64, u32>>,
     #[serde(default)]
     session: Session,
     version: u32,
@@ -1207,69 +1210,64 @@ impl Service {
         let Some(http) = self.http.lock().await.clone() else {
             return Ok(());
         };
-        let (initialized, cursor) = {
+        let cutoff = now_seconds().saturating_sub(TRACKED_WINDOW_SECONDS) as u32;
+        let cursor = {
             let state = self.state.lock().await;
-            (
-                state.file.initialized,
-                (state.file.last_start_time, state.file.last_match_id),
-            )
-        };
-        if !initialized {
-            let mut bootstrap_cursor = (0, 0);
-            loop {
-                let mut events = self
-                    .api
-                    .list_events(bootstrap_cursor.0, bootstrap_cursor.1)
-                    .await?;
-                events.sort_by_key(|item| (item.start_time, item.match_id));
-                let Some(latest) = events.last() else {
-                    break;
-                };
-                bootstrap_cursor = (latest.start_time, latest.match_id);
-                if events.len() < EVENT_PAGE_LIMIT {
-                    break;
-                }
+            if state.file.initialized {
+                (state.file.last_start_time, state.file.last_match_id)
+            } else {
+                (cutoff, 0)
             }
+        };
+        // The events API orders by game start, not ingestion time. A recovered
+        // result can land behind the cursor after a newer game has posted.
+        let mut after = cursor.min((cutoff, 0));
+        let mut events = Vec::new();
+        loop {
+            let page = self.api.list_events(after.0, after.1).await?;
+            let full = page.len() == EVENT_PAGE_LIMIT;
+            events.extend(page);
+            if !full {
+                break;
+            }
+            let last = events.last().expect("full event page");
+            after = (last.start_time, last.match_id);
+        }
+        {
             let mut state = self.state.lock().await;
-            if !state.file.initialized {
-                state.file.last_start_time = bootstrap_cursor.0;
-                state.file.last_match_id = bootstrap_cursor.1;
-                state.file.initialized = true;
+            if state.file.processed_matches.is_none() {
+                state.file.seed_processed(&events, cutoff);
                 state.save().await?;
             }
-            return Ok(());
-        }
-
-        let mut events = self.api.list_events(cursor.0, cursor.1).await?;
-        events.sort_by_key(|item| (item.start_time, item.match_id));
-        let mut state = self.state.lock().await;
-        if !state.file.initialized {
-            if let Some(latest) = events.last() {
-                state.file.last_start_time = latest.start_time;
-                state.file.last_match_id = latest.match_id;
+            if let Some(seen) = &state.file.processed_matches {
+                events.retain(|event| !seen.contains_key(&event.match_id));
             }
-            state.file.initialized = true;
-            state.save().await?;
-            return Ok(());
         }
         // Matches our collectors reported live get a post even without
         // configured members, naming the linked players who were in them.
-        let reported = if events.is_empty() {
-            HashMap::new()
-        } else {
-            self.api
-                .list_live(now_seconds().saturating_sub(TRACKED_WINDOW_SECONDS))
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|live| (live.match_id, live.account_ids))
-                .collect::<HashMap<_, _>>()
-        };
-        let linked = Self::linked_accounts(&state);
+        if events.is_empty() {
+            return Ok(());
+        }
+        let reported = self
+            .api
+            .list_live(u64::from(cutoff))
+            .await?
+            .into_iter()
+            .map(|live| (live.match_id, live.account_ids))
+            .collect::<HashMap<_, _>>();
         for event in events {
-            let detail = self.api.get_match(&event.uuid).await?;
+            let late = (event.start_time, event.match_id) <= cursor;
+            let detail = match self.api.get_match(&event.uuid).await {
+                Err(error) if late => {
+                    warn!(%error, match_id = event.match_id, "Recovered match unavailable; retrying next poll");
+                    continue;
+                }
+                result => result?,
+            };
+            let mut state = self.state.lock().await;
             let reporters = reported.get(&event.match_id);
             if reporters.is_some() || detail.players.iter().any(|player| player.member.is_some()) {
+                let linked = Self::linked_accounts(&state);
                 let mut played_by = reporters
                     .into_iter()
                     .flatten()
@@ -1283,18 +1281,28 @@ impl Service {
                     .get(&event.match_id)
                     .cloned()
                     .unwrap_or_default();
-                let session = state.file.session.with_match(&detail, &friends);
-                let post = match_post(&detail, &played_by, &friends, &self.config.web_url, session);
+                // An older result must not replace the latest session or streak.
+                let session = if late {
+                    state.file.session
+                } else {
+                    state.file.session.with_match(&detail, &friends)
+                };
+                let mut post =
+                    match_post(&detail, &played_by, &friends, &self.config.web_url, session);
+                if late {
+                    post.content.push_str("\n↩️ Recovered result");
+                }
                 let message = CreateMessage::new()
                     .content(post.content)
                     .components(post.components)
                     .embeds(post.embeds)
                     .allowed_mentions(CreateAllowedMentions::new());
+                drop(state);
                 self.service_send_message(&http, message).await?;
+                state = self.state.lock().await;
                 state.file.session = session;
             }
-            state.file.last_start_time = event.start_time;
-            state.file.last_match_id = event.match_id;
+            state.file.remember_processed(&event, cutoff);
             state.save().await?;
         }
         Ok(())
@@ -1307,6 +1315,34 @@ impl Service {
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.config.channel_id.send_message(http, message).await?;
         Ok(())
+    }
+}
+
+impl StateFile {
+    fn seed_processed(&mut self, events: &[ApiMatchEvent], cutoff: u32) {
+        if !self.initialized {
+            (self.last_start_time, self.last_match_id) = events
+                .last()
+                .map(|last| (last.start_time, last.match_id))
+                .unwrap_or((cutoff, 0));
+            self.initialized = true;
+        }
+        let cursor = (self.last_start_time, self.last_match_id);
+        self.processed_matches = Some(
+            events
+                .iter()
+                .filter(|event| (event.start_time, event.match_id) <= cursor)
+                .map(|event| (event.match_id, event.start_time))
+                .collect(),
+        );
+    }
+
+    fn remember_processed(&mut self, event: &ApiMatchEvent, cutoff: u32) {
+        let seen = self.processed_matches.get_or_insert_default();
+        seen.retain(|_, start| *start >= cutoff);
+        seen.insert(event.match_id, event.start_time);
+        (self.last_start_time, self.last_match_id) =
+            (self.last_start_time, self.last_match_id).max((event.start_time, event.match_id));
     }
 }
 
@@ -1788,6 +1824,7 @@ fn player_path(path: &str, last_matches: Option<u32>) -> String {
 
 fn empty_state() -> StateFile {
     StateFile {
+        processed_matches: None,
         session: Session::default(),
         version: 1,
         initialized: false,
@@ -1876,6 +1913,33 @@ mod tests {
                 detail_player(1, "Bebop", 12_000),
             ],
         }
+    }
+
+    #[test]
+    fn late_results_survive_restart_without_replaying_old_posts_or_rewinding_cursor() {
+        let event = |id| ApiMatchEvent {
+            uuid: format!("match-{id}"),
+            match_id: id,
+            start_time: id as u32 * 100,
+        };
+        let mut state = empty_state();
+        state.initialized = true;
+        state.last_start_time = 300;
+        state.last_match_id = 3;
+        state.seed_processed(&[event(1), event(3), event(4)], 0);
+        let seen = state.processed_matches.as_ref().unwrap();
+        assert!(seen.contains_key(&3));
+        assert!(!seen.contains_key(&4));
+        assert!(!seen.contains_key(&2));
+        state.remember_processed(&event(4), 150);
+        state.remember_processed(&event(2), 150);
+        let restored: StateFile =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!((restored.last_start_time, restored.last_match_id), (400, 4));
+        assert_eq!(
+            restored.processed_matches.unwrap(),
+            BTreeMap::from([(2, 200), (3, 300), (4, 400)])
+        );
     }
 
     #[test]

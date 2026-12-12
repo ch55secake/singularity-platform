@@ -34,8 +34,8 @@ const AFTER_END_SECONDS: u64 = 60;
 pub(crate) const CANCELLED_WITHIN_SECONDS: u64 = 5 * 60;
 /// Without an end report, avoid spending shared lookups on games still in progress.
 const UNCONFIRMED_FALLBACK_SECONDS: u64 = 105 * 60;
-/// Stop asking for a match's salts this long after it was first reported.
-const GIVE_UP_SECONDS: u64 = 4 * 60 * 60;
+/// After four hours, give recent games priority and retry older games hourly.
+const RECOVERY_AGE: u64 = 4 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +44,10 @@ pub(crate) enum LiveEvent {
     Ended,
     /// Written by the platform once salts are stored for the match.
     SaltsStored,
+    /// Internal retry checkpoint, including any server-requested cooldown.
+    SaltLookup {
+        not_before: u64,
+    },
 }
 
 /// The log lives next to the salt spool unless SINGULARITY_LIVE_PATH says otherwise.
