@@ -379,6 +379,8 @@ mod tests {
             "teams",
             "awards",
             "aim",
+            "replay",
+            "replay-player",
         ] {
             let response = render(&api, panel, &uuid, selected, &state).await.unwrap();
             let json = serde_json::to_value(response).unwrap();
@@ -387,6 +389,22 @@ mod tests {
                 continue;
             }
             let embed = &json["embeds"][0];
+            if panel.starts_with("replay") {
+                let menu = &json["components"][0]["components"][0];
+                assert_eq!(menu["custom_id"], format!("match:replay-player:{uuid}"));
+                if panel == "replay-player" {
+                    assert_eq!(menu["options"][1]["default"], true);
+                }
+                let fields = embed["fields"].as_array().unwrap();
+                assert!(fields.iter().any(|field| field["name"] == "Jungle"));
+                assert!(fields.iter().all(|field| {
+                    field["value"]
+                        .as_str()
+                        .is_some_and(|text| (1..=1024).contains(&text.encode_utf16().count()))
+                }));
+                println!("{panel}: {} fields", fields.len());
+                continue;
+            }
             let body = embed["description"].as_str().unwrap();
             assert!((1..=4096).contains(&body.encode_utf16().count()));
             if panel == "builds" {

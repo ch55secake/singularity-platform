@@ -223,10 +223,12 @@ fn camps(resources: &[Resource], duration: u32) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     clears.sort_unstable_by_key(|(_, duration)| *duration);
+    let count = clears.len();
+    let median = (clears[(count - 1) / 2].1 + clears[count / 2].1) / 2;
+    let noun = if count == 1 { "clear" } else { "clears" };
     format!(
-        "{} observed camp clears · first: {first}\nMedian spawn to empty · {}",
-        clears.len(),
-        format_duration(clears[clears.len() / 2].1)
+        "{count} observed camp {noun} · first: {first}\nMedian spawn to empty · {}",
+        format_duration(median)
     )
 }
 
@@ -323,9 +325,50 @@ mod tests {
             event(2, false, 165.),
         ];
         assert!(camps(&events, 150).contains("No complete"));
-        assert!(camps(&events, 170).contains("1 observed camp clears · first: 2:40"));
+        assert!(camps(&events, 170).contains("1 observed camp clear · first: 2:40"));
     }
 
+    #[test]
+    fn proximity_requires_a_living_sample_in_the_last_ten_seconds() {
+        let mut detail = super::super::tests::sample_match();
+        detail.replay.paths.interval_s = 1.0;
+        let mut track = Track {
+            x: vec![1600.; 31],
+            y: vec![0.; 31],
+            health: vec![100; 31],
+        };
+        track.x[19] = 0.;
+        track.x[25] = 0.;
+        track.health[25] = 0;
+        detail.replay.paths.players.insert("1".into(), track);
+        detail.replay.objectives.push(Objective {
+            t: 30,
+            kind: "mid_boss".into(),
+            position: Some([0., 0.]),
+        });
+        assert!(positioning(&detail, 1).unwrap().contains("Near 0/1"));
+        detail.replay.paths.players.get_mut("1").unwrap().x[20] = 1500.;
+        assert!(
+            positioning(&detail, 1)
+                .unwrap()
+                .contains("Near Mid Boss · 0:30")
+        );
+    }
+
+    #[test]
+    fn timing_comparison_ignores_resales_and_missing_baselines() {
+        let mut detail = super::super::tests::sample_match();
+        let player = &mut detail.players[0];
+        player.build = serde_json::from_value(serde_json::json!([
+            {"kind":"item","id":1,"name":"A","t":90,"sold_t":110},
+            {"kind":"item","id":1,"name":"A","t":1600},
+            {"kind":"item","id":2,"name":"B","t":165},
+            {"kind":"item","id":3,"name":"C","t":200}
+        ]))
+        .unwrap();
+        let text = build_delta(player, &HashMap::from([(1, 120), (2, 100)])).unwrap();
+        assert_eq!(text, "B · 2:45 · 1:05 later\nA · 1:30 · 0:30 earlier");
+    }
     #[test]
     fn flattened_replay_accepts_json_slot_keys() {
         let data = serde_json::json!({"paths":{"interval_s":1,"players":{"2":{"x":[1],"y":[1],"health":[100]}}}});
