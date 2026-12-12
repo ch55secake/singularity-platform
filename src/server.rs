@@ -19,6 +19,7 @@ pub(super) fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/ingest/salts", post(ingest::ingest_salts))
         .route("/ingest/live", post(live::report))
+        .route("/ingest/heartbeat", post(live::heartbeat))
         // Not under /api: the web app proxies /api to browsers, and this list
         // carries Steam account IDs for the Discord bot.
         .route("/live", get(live::list))

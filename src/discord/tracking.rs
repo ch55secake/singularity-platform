@@ -1,10 +1,10 @@
+use super::health;
 use super::{
     ApiError, ApiLiveMatch, CommandInteraction, CommandOptionType, CreateCommand,
     CreateCommandOption, MatchPhase, Reply, Service, StateFile, TRACKED_WINDOW_SECONDS, cancelled,
     format_duration, integer_option, now_seconds, players_text, string_option,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
 
 const COMMANDS: [(&str, &str); 6] = [
     ("live", "Show games currently reported by collectors"),
@@ -32,6 +32,15 @@ pub(super) fn commands() -> impl Iterator<Item = CreateCommand> {
     COMMANDS.into_iter().map(|(name, description)| {
         let command = CreateCommand::new(name).description(description);
         match name {
+            "status" => command.add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "alerts",
+                    "Private collector and worker alerts",
+                )
+                .add_string_choice("Enable DMs", "on")
+                .add_string_choice("Disable DMs", "off"),
+            ),
             "recent" => command.add_option(
                 CreateCommandOption::new(CommandOptionType::Integer, "page", "Page of ten games")
                     .min_int_value(1)
@@ -121,6 +130,11 @@ pub(super) async fn handle(
         };
         return Ok(Reply::Text(format!("`{id}` · {message}")));
     }
+    if name == "status"
+        && let Some(choice) = string_option(&options, "alerts")
+    {
+        return health::subscribe(service, command.user.id.get(), choice == "on").await;
+    }
     let now = now_seconds();
     let reports = api
         .list_live(now.saturating_sub(TRACKED_WINDOW_SECONDS))
@@ -139,15 +153,38 @@ pub(super) async fn handle(
             "**Tracking API · Online**".into(),
             format!("Last collector report · {}", timestamp(latest)),
         ];
-        let passes: BTreeMap<String, u64> =
-            api.get_url(format!("{}/live/status", api.root())).await?;
+        let passes = health::read(api).await?;
+        let collectors: Vec<_> = passes
+            .iter()
+            .filter(|(key, _)| key.starts_with("collector-"))
+            .collect();
+        let online = collectors
+            .iter()
+            .filter(|(key, at)| !health::stale(key, **at, now))
+            .count();
+        lines.push(if collectors.is_empty() {
+            "No collector heartbeats received yet.".into()
+        } else {
+            format!("**Collectors · {online}/{} online**", collectors.len())
+        });
+        for (key, at) in collectors.into_iter().take(10) {
+            lines.push(format!(
+                "{} {key} · {}",
+                health::indicator(key, *at, now),
+                timestamp(Some(*at))
+            ));
+        }
         lines.push("**Last successful worker passes**".into());
         for worker in ["metadata", "parser", "replay"] {
             lines.push(format!(
-                "{worker} · {}",
+                "{} {worker} · {}",
+                passes
+                    .get(worker)
+                    .map_or("⚪", |at| health::indicator(worker, *at, now)),
                 timestamp(passes.get(worker).copied())
             ));
         }
+        lines.push("Use `/status alerts:on` or `/status alerts:off` for private alerts.".into());
         return Ok(Reply::Text(lines.join("\n")));
     }
     let mut reports = reports?;
