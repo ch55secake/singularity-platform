@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::{ErrorBody, auth::bearer_token, constant_time_eq, server_config::non_empty_env};
 
 mod clickhouse;
+pub(crate) mod encounters;
 mod impact;
 mod lane_pairings;
 mod lane_stats;
