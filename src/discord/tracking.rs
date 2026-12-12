@@ -6,7 +6,11 @@ use super::{
 };
 use serde::Deserialize;
 
-const COMMANDS: [(&str, &str); 6] = [
+const COMMANDS: [(&str, &str); 7] = [
+    (
+        "weekly",
+        "Show this week's group results or the previous week",
+    ),
     ("live", "Show games currently reported by collectors"),
     ("scout", "Show the current lobby scouting report"),
     (
@@ -32,6 +36,11 @@ pub(super) fn commands() -> impl Iterator<Item = CreateCommand> {
     COMMANDS.into_iter().map(|(name, description)| {
         let command = CreateCommand::new(name).description(description);
         match name {
+            "weekly" => command.add_option(
+                CreateCommandOption::new(CommandOptionType::String, "period", "Week to show")
+                    .add_string_choice("Current", "current")
+                    .add_string_choice("Previous", "previous"),
+            ),
             "status" => command.add_option(
                 CreateCommandOption::new(
                     CommandOptionType::String,
@@ -80,6 +89,14 @@ pub(super) async fn handle(
         )));
     }
     let api = &service.api;
+    if name == "weekly" {
+        let previous = string_option(&options, "period").as_deref() == Some("previous");
+        let state = service.state.lock().await;
+        return Ok(match state.file.recaps.weekly(now_seconds(), previous) {
+            Some(embed) => Reply::Embed(Box::new(embed)),
+            None => Reply::Text("No group results recorded for that week.".into()),
+        });
+    }
     if name == "recent" {
         let page = integer_option(&options, "page").unwrap_or(1).clamp(1, 1001);
         let matches: Vec<Recent> = api

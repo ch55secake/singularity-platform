@@ -1505,7 +1505,7 @@ impl Service {
                 self.publish_result(&http, existing, post).await?;
                 state = self.state.lock().await;
                 state.file.forget_message(event.match_id);
-                state.file.recaps.record(&detail, &friends, late);
+                state.file.recaps.record(&detail, &friends, late, &records);
                 state.file.session = session;
             }
             state.file.remember_processed(&event, cutoff);
