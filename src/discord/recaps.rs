@@ -30,6 +30,8 @@ pub(super) struct Recaps {
     posted_week: u64,
     #[serde(default)]
     seeded: bool,
+    #[serde(default)]
+    grouped_by_member: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -183,7 +185,11 @@ impl Recaps {
 
     fn weekly_post(&self, now: u64) -> Option<(u64, super::charts::Report)> {
         let end = week_end(now) - WEEK;
-        if !self.seeded || end <= self.posted_week || now - end >= TRACKED_WINDOW_SECONDS {
+        if !self.seeded
+            || !self.grouped_by_member
+            || end <= self.posted_week
+            || now - end >= TRACKED_WINDOW_SECONDS
+        {
             return None;
         }
         Some((end, self.weekly(now, true)?))
@@ -210,7 +216,15 @@ impl Summary {
         self.wins += u32::from(won);
         self.losses += u32::from(!won);
         for player in &detail.players {
-            if let Some(name) = friend_name(player, friends) {
+            // The live roster may have a different display name for the same
+            // member. A missed scout must not create a second leaderboard row.
+            if let Some(name) = player
+                .member
+                .as_ref()
+                .map(|m| m.name.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .or_else(|| friend_name(player, friends))
+            {
                 let stats = self.players.entry(name.to_owned()).or_default();
                 stats.games += 1;
                 if let Some(awards) = records.get(&player.slot) {
@@ -297,21 +311,20 @@ impl Service {
     // On upgrade, include games already played this week and the preceding week.
     // No cursor updates, session changes or historical match announcements.
     pub(super) async fn seed_weekly(&self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.state.lock().await.file.recaps.seeded {
-            return Ok(());
+        {
+            let state = self.state.lock().await;
+            if state.file.recaps.seeded && state.file.recaps.grouped_by_member {
+                return Ok(());
+            }
         }
+        let mut refreshed = Recaps::default();
         let since = week_end(now_seconds()) - 2 * WEEK;
         let events = self
             .api
             .events_after(((since - 4 * 3600) as u32, 0))
             .await?;
         for event in events {
-            if self
-                .state
-                .lock()
-                .await
-                .file
-                .recaps
+            if refreshed
                 .weeks
                 .values()
                 .any(|week| week.weekly_ids.contains(&event.match_id))
@@ -333,15 +346,26 @@ impl Service {
                 .unwrap_or_default();
             if let Some(won) = group_win(&detail, &friends) {
                 let records = self.api.records(detail.match_id).await;
-                let mut state = self.state.lock().await;
-                state
-                    .file
-                    .recaps
-                    .record_week(&detail, &friends, won, &records);
+                refreshed.record_week(&detail, &friends, won, &records);
             }
         }
         let mut state = self.state.lock().await;
-        state.file.recaps.seeded = true;
+        // Keep the saved summaries until the entire refresh succeeds. If the
+        // notification worker added another game in the meantime, retry with it.
+        let recaps = &mut state.file.recaps;
+        for (end, old) in recaps.weeks.range(since + 1..) {
+            if !old.weekly_ids.is_empty()
+                && !refreshed
+                    .weeks
+                    .get(end)
+                    .is_some_and(|new| old.weekly_ids.is_subset(&new.weekly_ids))
+            {
+                return Err("weekly history snapshot is incomplete".into());
+            }
+        }
+        recaps.weeks.extend(refreshed.weeks);
+        recaps.seeded = true;
+        recaps.grouped_by_member = true;
         state.save().await
     }
 
@@ -447,6 +471,29 @@ mod tests {
     }
 
     #[test]
+    fn weekly_rankings_group_scouted_alias_and_unscouted_member() {
+        let mut recaps = Recaps::default();
+        let mut game = sample_match();
+        let player = game
+            .players
+            .iter_mut()
+            .find(|p| p.hero.name == "Haze")
+            .unwrap();
+        player.member = Some(crate::discord::ApiMember { name: "max".into() });
+        recaps.record_week(
+            &game,
+            &[("Haze".into(), "Alias".into())],
+            true,
+            &Default::default(),
+        );
+        game.match_id += 1;
+        recaps.record_week(&game, &[], false, &Default::default());
+        let summary = recaps.weeks.values().next().unwrap();
+        assert_eq!(summary.players["max"].games, 2);
+        assert!(!summary.players.contains_key("Alias"));
+    }
+
+    #[test]
     fn weekly_post_follows_the_sunday_boundary_and_survives_restart() {
         let mut recaps = Recaps::default();
         let mut game = sample_match();
@@ -457,6 +504,7 @@ mod tests {
         assert!(recaps.weekly_post(sunday - 1).is_none());
         assert!(recaps.weekly_post(sunday).is_none());
         recaps.seeded = true;
+        recaps.grouped_by_member = true;
         assert_eq!(recaps.weekly_post(sunday).unwrap().0, sunday);
         recaps.posted_week = sunday;
         let restored: Recaps =
