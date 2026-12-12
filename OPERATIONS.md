@@ -268,8 +268,11 @@ Live matches come from two places:
   matching lobby with both teams can fill the existing message independently
   of the broadcast. Ended or expired matches stop waiting for both sources.
 
-Every match a collector reported also gets the after-match summary, naming the
-linked Discord users who played it, even without configured members.
+The live message changes to **Match finished** on an end report and **Results
+delayed** after five minutes without a result. Scouting cards stay visible
+until the recap replaces them. The bot saves message IDs and phases across
+restarts. If no live message exists or Discord reports it was deleted, the
+bot sends a new recap. Editing a message does not send a new notification.
 
 ### Collector match reports
 
