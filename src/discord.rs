@@ -1799,40 +1799,25 @@ impl Session {
     }
 }
 
-fn highlights(detail: &ApiMatchDetail, friends: &Friends) -> String {
-    let mut lines = vec![];
-    let mut add = |label: &str, metric: fn(&ApiDetailPlayer) -> f64, mvp: bool| {
-        let Some(best) = detail.players.iter().map(metric).max_by(f64::total_cmp) else {
-            return;
-        };
-        if !mvp && best == 0.0 {
-            return;
-        }
-        let winners = detail
-            .players
-            .iter()
-            .filter(|p| metric(p) == best)
-            .collect::<Vec<_>>();
-        if winners.len() > 2 || winners.len() == detail.players.len() {
-            return;
-        }
-        let names = winners
-            .iter()
-            .map(|p| safe_embed_text(friend_name(p, friends).unwrap_or(&p.hero.name), 36))
-            .collect::<Vec<_>>()
-            .join(" & ");
-        let value = if mvp {
-            format!("{best:.2} impact")
-        } else {
-            format_thousands(best as u32)
-        };
-        lines.push(format!("{label} · **{names}** · {value}"));
-    };
-    add("👑 MVP", |p| p.impact.score, true);
-    add("💥 Damage", |p| f64::from(p.hero_damage), false);
-    add("🤝 Assists", |p| f64::from(p.assists), false);
-    add("💰 Souls", |p| f64::from(p.souls), false);
-    lines.join("\n")
+fn match_mvp(detail: &ApiMatchDetail, friends: &Friends) -> Option<String> {
+    let best = detail
+        .players
+        .iter()
+        .map(|p| p.impact.score)
+        .max_by(f64::total_cmp)?;
+    let names = detail
+        .players
+        .iter()
+        .filter(|p| p.impact.score == best)
+        .map(|p| safe_embed_text(friend_name(p, friends).unwrap_or(&p.hero.name), 36))
+        .collect::<Vec<_>>();
+    if names.len() > 2 || names.len() == detail.players.len() {
+        return None;
+    }
+    Some(format!(
+        "👑 MVP · **{}** · {best:.2} impact",
+        names.join(" & ")
+    ))
 }
 
 fn match_post(
@@ -1863,20 +1848,22 @@ fn match_post(
     }
 
     let mut recap = CreateEmbed::new().colour(colour);
+    let mut summary = vec![];
     if outcome.is_none()
         && let Some(team) = TEAM_NAMES.get(detail.winning_team as usize)
     {
-        recap = recap.description(format!("🏆 **{team}** won"));
+        summary.push(format!("🏆 **{team}** won"));
+    }
+    if let Some(mvp) = match_mvp(detail, friends) {
+        summary.push(mvp);
+    }
+    if !summary.is_empty() {
+        recap = recap.description(summary.join("\n"));
     }
     for p in &detail.players {
         if let Some(name) = friend_name(p, friends) {
-            let aim = if p.aim.shots_hit + p.aim.shots_missed > 0 {
-                format!(" · {:.0}% accuracy", accuracy(p) * 100.0)
-            } else {
-                String::new()
-            };
             let mut stats = format!(
-                "**{} / {} / {}** · {} damage{aim}",
+                "**{} / {} / {}** · {} damage",
                 p.kills,
                 p.deaths,
                 p.assists,
@@ -1907,17 +1894,11 @@ fn match_post(
             );
         }
     }
-    let highlights = highlights(detail, friends);
-    if !highlights.is_empty() {
-        recap = recap.field("Match highlights", highlights, false);
-    }
+    let mut footer = format!("Match {}", detail.match_id);
     if session.last_id == detail.match_id && session.end != 0 {
-        recap = recap.field("Session", session.record(), false);
+        footer.push_str(&format!(" · Session {}", session.record()));
     }
-    let recap = recap.footer(serenity::all::CreateEmbedFooter::new(format!(
-        "Match {}",
-        detail.match_id
-    )));
+    let recap = recap.footer(serenity::all::CreateEmbedFooter::new(footer));
     Post {
         content,
         embeds: vec![recap],
@@ -2360,11 +2341,24 @@ mod tests {
 
         assert_eq!(post.content, "❌ **Defeat** · 31:50 · **6v6**\n👥 <@5>");
         let rows = serde_json::to_value(&post.components).unwrap();
-        assert_eq!(rows[1]["components"][2]["url"], "http://rake/m/abc");
-        assert_eq!(
-            rows[0]["components"][0]["custom_id"],
-            "match:scoreboard:abc"
-        );
+        assert_eq!(rows[0]["components"][3]["url"], "http://rake/m/abc");
+        assert_eq!(rows[0]["components"][0]["custom_id"], "match:card:abc");
+        let more = &rows[1]["components"][0];
+        assert_eq!(more["custom_id"], "match:more:abc");
+        let options = more["options"].as_array().unwrap();
+        for key in [
+            "scoreboard",
+            "builds",
+            "lanes",
+            "teams",
+            "aim",
+            "awards",
+            "rematches",
+            "previous",
+            "next",
+        ] {
+            assert!(options.iter().any(|o| o["value"] == key));
+        }
         let recap = serde_json::to_value(&post.embeds).unwrap();
         assert_eq!(recap[0]["fields"][0]["name"], "hobnobs — Vyper");
         let stats = recap[0]["fields"][0]["value"].as_str().unwrap();
@@ -2372,7 +2366,7 @@ mod tests {
         assert!(stats.contains("Hero best · 8 kills"));
         assert!(stats.contains("5 wins in a row"));
         assert!(
-            recap[0]["fields"][1]["value"]
+            recap[0]["description"]
                 .as_str()
                 .unwrap()
                 .contains("MVP · **Haze**")
