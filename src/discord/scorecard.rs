@@ -26,6 +26,7 @@ struct Image {
     x: i32,
     y: i32,
     size: u32,
+    fallback: String,
 }
 
 fn escape(value: &str, limit: usize) -> String {
@@ -46,10 +47,16 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
     );
     let duration = format_duration(detail.duration_s);
     write!(svg,r##"<text x="40" y="52" font-size="29" font-weight="bold">SINGULARITY</text><text x="1280" y="50" text-anchor="end" fill="#b5c3dd">MATCH {}   /   {duration}</text>"##,detail.match_id).unwrap();
-    let mvp = detail
+    let best = detail
         .players
         .iter()
-        .max_by(|a, b| a.impact.score.total_cmp(&b.impact.score));
+        .map(|p| p.impact.score)
+        .max_by(f64::total_cmp);
+    let leaders = detail
+        .players
+        .iter()
+        .filter(|p| Some(p.impact.score) == best)
+        .count();
     let mut y = 82;
     for (team, color) in COLORS.iter().enumerate() {
         let players: Vec<_> = detail
@@ -94,11 +101,12 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
             };
             let label = escape(friend.unwrap_or(""), 22);
             let hero = escape(&p.hero.name, 19);
-            let star = if mvp.is_some_and(|best| best.slot == p.slot) {
-                "MVP"
-            } else {
-                ""
-            };
+            let star =
+                if Some(p.impact.score) == best && leaders <= 2 && leaders < detail.players.len() {
+                    "MVP"
+                } else {
+                    ""
+                };
             write!(svg,r##"<rect x="36" y="{y}" width="1248" height="54" rx="6" fill="{fill}"/><rect x="36" y="{y}" width="5" height="54" fill="{color}"/><text x="108" y="{}" font-weight="bold">{hero}</text><text x="108" y="{}" font-size="16" fill="{color}">{label}</text><text x="326" y="{}" fill="#ffda7b" font-weight="bold">{star}</text>"##,y+23,y+44,y+34).unwrap();
             for (x, text) in [
                 (400, format!("{} / {} / {}", p.kills, p.deaths, p.assists)),
@@ -114,6 +122,7 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
                     x: 48,
                     y: y + 2,
                     size: 50,
+                    fallback: String::new(),
                 });
             }
             let mut items = p
@@ -126,31 +135,22 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
             items.reverse();
             for (i, item) in items.iter().enumerate() {
                 let x = 878 + 66 * i as i32;
-                if let Some(url) = &item.icon
-                    && url.ends_with(".png")
-                {
-                    images.push(Image {
-                        url: url.clone(),
-                        x,
-                        y: y + 5,
-                        size: 44,
-                    });
-                } else {
-                    write!(
-                        svg,
-                        r##"<text x="{x}" y="{}" fill="#b5c3dd" font-size="13">{}</text>"##,
-                        y + 31,
-                        escape(
-                            &item
-                                .name
-                                .split_whitespace()
-                                .filter_map(|word| word.chars().next())
-                                .collect::<String>(),
-                            4
-                        )
-                    )
-                    .unwrap();
-                }
+                let initials = item
+                    .name
+                    .split_whitespace()
+                    .filter_map(|word| word.chars().next())
+                    .collect::<String>();
+                images.push(Image {
+                    url: item.icon.clone().unwrap_or_default(),
+                    x,
+                    y: y + 5,
+                    size: 44,
+                    fallback: if initials.chars().count() > 1 {
+                        escape(&initials, 4)
+                    } else {
+                        escape(&item.name, 5)
+                    },
+                });
             }
             y += 59;
         }
@@ -176,7 +176,7 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
             .max()
             .unwrap_or(0)
             .max(1);
-        write!(svg,r##"<text x="40" y="936" fill="#bfcee6" font-size="16">SOUL LEAD  /  PEAK {peak}</text><path d="M40 1016 H1280" stroke="#50617a"/>"##).unwrap();
+        write!(svg,r##"<text x="40" y="936" fill="#bfcee6" font-size="16">SOUL LEAD  /  PEAK {peak}</text><text x="1270" y="936" text-anchor="end" font-size="16"><tspan fill="{}">▲ {}</tspan>   /   <tspan fill="{}">▼ {}</tspan></text><path d="M40 1016 H1280" stroke="#50617a"/>"##,COLORS[0],TEAM_NAMES[0],COLORS[1],TEAM_NAMES[1]).unwrap();
         let mut last_label = 0;
         for (t, (_, lead)) in samples {
             let x = 40 + 1210 * u64::from(t) / u64::from(detail.duration_s.max(1));
@@ -184,7 +184,7 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
                 write!(svg,r##"<text x="{x}" y="1104" font-size="15" fill="#98a8c3" text-anchor="middle">{}</text>"##,format_duration(t)).unwrap();
                 last_label = x;
             }
-            let height = lead.abs() * 64 / peak;
+            let height = (lead.abs() * 64 / peak).max(i64::from(lead != 0));
             let top = if lead >= 0 { 1016 - height } else { 1016 };
             write!(
                 svg,
@@ -194,7 +194,6 @@ fn layout(detail: &ApiMatchDetail, friends: &Friends) -> (String, Vec<Image>) {
             .unwrap();
         }
     }
-    svg.push_str("</svg>");
     (svg, images)
 }
 
@@ -221,7 +220,7 @@ pub(super) async fn generate(
     friends: Vec<(String, String)>,
 ) -> anyhow::Result<Vec<u8>> {
     let permit = RENDERS.try_acquire()?;
-    let (svg, images) = layout(&detail, &friends);
+    let (mut svg, images) = layout(&detail, &friends);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
@@ -231,7 +230,10 @@ pub(super) async fn generate(
     let mut assets = HashMap::new();
     let _ = tokio::time::timeout(Duration::from_secs(7), async {
         for image in &images {
-            if !image.url.starts_with(ASSETS) || !seen.insert(&image.url) {
+            if !image.url.starts_with(ASSETS)
+                || !image.url.ends_with(".png")
+                || !seen.insert(&image.url)
+            {
                 continue;
             }
             if jobs.len() >= 8
@@ -251,6 +253,12 @@ pub(super) async fn generate(
     jobs.abort_all();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        for image in &images {
+            if !image.fallback.is_empty() && !assets.contains_key(&image.url) {
+                write!(svg, r##"<text x="{}" y="{}" text-anchor="middle" font-size="14" fill="#b5c3dd">{}</text>"##,image.x+22,image.y+27,image.fallback).unwrap();
+            }
+        }
+        svg.push_str("</svg>");
         let fonts = usvg::FontdbResolver::system();
         let tree = usvg::Tree::from_str(
             &svg,
@@ -302,6 +310,24 @@ pub(super) async fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn scorecard_renders_without_a_cdn_and_escapes_friend_names() {
+        let mut detail = super::super::tests::sample_match();
+        let first = &mut detail.players[0];
+        first.build = serde_json::from_value(serde_json::json!([
+            {"kind":"item","name":"Spirit <&>","t":35},
+            {"kind":"item","name":"Sold","t":10,"sold_t":60}
+        ]))
+        .unwrap();
+        let friends = vec![(first.hero.name.clone(), "Foo <&> Bar".to_owned())];
+        let (svg, images) = layout(&detail, &friends);
+        assert!(svg.contains("Foo &lt;&amp;&gt; Bar"));
+        assert_eq!(images.len(), 1);
+        let png = generate(detail, friends).await.unwrap();
+        let card = Pixmap::decode_png(&png).unwrap();
+        assert_eq!((card.width(), card.height()), (1320, 1120));
+    }
+
     #[tokio::test]
     #[ignore = "needs SINGULARITY_PREVIEW_MATCH and network access to assets"]
     async fn preview() {
