@@ -35,6 +35,7 @@ use crate::discord_live::{
     ActiveMatch, BROADCAST_LOOKUP_INTERVAL, LiveScout, TEAM_NAMES, live_heading,
 };
 use crate::live::CANCELLED_WITHIN_SECONDS;
+use crate::read_api::records::BySlot;
 
 mod health;
 mod panels;
@@ -443,6 +444,17 @@ impl ApiClient {
             .await
     }
 
+    async fn records(&self, id: u64) -> BySlot {
+        let request = self
+            .http
+            .get(format!("{}/live/{id}/records", self.root()))
+            .timeout(Duration::from_secs(2));
+        self.request(request).await.unwrap_or_else(|error| {
+            warn!(%error, match_id = id, "Skipping personal records");
+            BySlot::new()
+        })
+    }
+
     async fn get_player(
         &self,
         account_id: u32,
@@ -742,6 +754,7 @@ impl Service {
     }
 
     async fn lookup_post(&self, detail: &ApiMatchDetail) -> Post {
+        let records = self.api.records(detail.match_id).await;
         let state = self.state.lock().await;
         let friends = state
             .file
@@ -755,6 +768,7 @@ impl Service {
             friends,
             &self.config.web_url,
             state.file.session,
+            &records,
         )
     }
 
@@ -1383,7 +1397,11 @@ impl Service {
             .collect::<HashMap<_, _>>();
         for event in events {
             let late = (event.start_time, event.match_id) <= cursor;
-            let detail = match self.api.get_match(&event.uuid).await {
+            let (detail, records) = tokio::join!(
+                self.api.get_match(&event.uuid),
+                self.api.records(event.match_id)
+            );
+            let detail = match detail {
                 Err(error) if late => {
                     warn!(%error, match_id = event.match_id, "Recovered match unavailable; retrying next poll");
                     continue;
@@ -1418,8 +1436,14 @@ impl Service {
                 } else {
                     state.file.session.with_match(&detail, &friends)
                 };
-                let mut post =
-                    match_post(&detail, &played_by, &friends, &self.config.web_url, session);
+                let mut post = match_post(
+                    &detail,
+                    &played_by,
+                    &friends,
+                    &self.config.web_url,
+                    session,
+                    &records,
+                );
                 if late {
                     post.content.push_str("\n↩️ Recovered result");
                 }
@@ -1699,6 +1723,7 @@ fn match_post(
     friends: &Friends,
     web_url: &str,
     session: Session,
+    records: &BySlot,
 ) -> Post {
     let outcome = group_win(detail, friends);
     let (result, colour) = match outcome {
@@ -1732,19 +1757,34 @@ fn match_post(
             } else {
                 String::new()
             };
+            let mut stats = format!(
+                "**{} / {} / {}** · {} damage{aim}",
+                p.kills,
+                p.deaths,
+                p.assists,
+                format_thousands(p.hero_damage)
+            );
+            if let Some(awards) = records.get(&p.slot) {
+                if !awards.personal.is_empty() {
+                    stats.push_str(&format!(
+                        "\n🏅 Personal best · {}",
+                        awards.personal.join(" · ")
+                    ));
+                }
+                if !awards.hero.is_empty() {
+                    stats.push_str(&format!("\n⭐ Hero best · {}", awards.hero.join(" · ")));
+                }
+                if awards.streak > 0 {
+                    stats.push_str(&format!("\n🔥 {} wins in a row", awards.streak));
+                }
+            }
             recap = recap.field(
                 format!(
                     "{} — {}",
                     safe_embed_text(name, 48),
                     safe_embed_text(&p.hero.name, 40)
                 ),
-                format!(
-                    "**{} / {} / {}** · {} damage{aim}",
-                    p.kills,
-                    p.deaths,
-                    p.assists,
-                    format_thousands(p.hero_damage)
-                ),
+                stats,
                 false,
             );
         }
@@ -2174,7 +2214,22 @@ mod tests {
         detail.players[0].impact.score = 1.8;
         let friends = [("Vyper".to_string(), "hobnobs".to_string())];
 
-        let post = match_post(&detail, &[5], &friends, "http://rake/", Session::default());
+        let records = BySlot::from([(
+            detail.players[0].slot,
+            crate::read_api::records::Awards {
+                personal: vec!["47100 damage".into()],
+                hero: vec!["8 kills".into()],
+                streak: 5,
+            },
+        )]);
+        let post = match_post(
+            &detail,
+            &[5],
+            &friends,
+            "http://rake/",
+            Session::default(),
+            &records,
+        );
 
         assert_eq!(post.content, "❌ **Defeat** · 31:50 · **6v6**\n👥 <@5>");
         let rows = serde_json::to_value(&post.components).unwrap();
@@ -2185,6 +2240,10 @@ mod tests {
         );
         let recap = serde_json::to_value(&post.embeds).unwrap();
         assert_eq!(recap[0]["fields"][0]["name"], "hobnobs — Vyper");
+        let stats = recap[0]["fields"][0]["value"].as_str().unwrap();
+        assert!(stats.contains("Personal best · 47100 damage"));
+        assert!(stats.contains("Hero best · 8 kills"));
+        assert!(stats.contains("5 wins in a row"));
         assert!(
             recap[0]["fields"][1]["value"]
                 .as_str()
@@ -2226,6 +2285,7 @@ mod tests {
             &[(hero, "friend".into())],
             "http://192.168.1.110",
             Session::default(),
+            &BySlot::new(),
         );
         let message = serde_json::json!({"content": post.content, "embeds": post.embeds});
         println!("{message}");
