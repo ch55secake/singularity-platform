@@ -188,6 +188,8 @@ struct ApiHeroAverage {
 #[derive(Debug, Clone, Deserialize)]
 struct ApiRecentMatch {
     uuid: String,
+    team: i32,
+    winning_team: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -756,7 +758,22 @@ impl Service {
             let account_id = self.linked_account(command.user.id).await?;
             self.api.get_player(account_id, last).await?
         };
-        Ok(Reply::Embed(Box::new(self.stats_embed(&player, last))))
+        let hero = player.heroes.first().map_or("—", |h| h.name.as_str());
+        let svg = charts::form_card(
+            &player.name,
+            &format!("Signature · {hero}"),
+            &format!(
+                "{:.0}% wins · {:.2} KDA",
+                player.win_rate * 100.,
+                player.kda
+            ),
+            player.recent.iter().map(|g| g.team == g.winning_team),
+        );
+        let report = charts::Report {
+            embed: self.stats_embed(&player, last),
+            svg,
+        };
+        Ok(Reply::Panel(Box::new(report.response().await)))
     }
 
     async fn handle_leaderboard(&self, options: &[ResolvedOption<'_>]) -> Result<Reply, ApiError> {
@@ -1565,7 +1582,31 @@ impl Service {
                     post.content.push_str("\n↩️ Recovered result");
                 }
                 drop(state);
-                self.publish_result(&http, existing, post).await?;
+                let rows = detail
+                    .players
+                    .iter()
+                    .filter_map(|p| {
+                        let name = friend_name(p, &friends)?;
+                        Some((
+                            p.hero.icon.clone(),
+                            format!("{name} · {}", p.hero.name),
+                            format!(
+                                "{} / {} / {} · {:+.1} impact",
+                                p.kills, p.deaths, p.assists, p.impact.score
+                            ),
+                        ))
+                    })
+                    .collect();
+                let image = scorecard::strip(
+                    &format!(
+                        "Match {} · {}",
+                        detail.match_id,
+                        format_duration(detail.duration_s)
+                    ),
+                    rows,
+                )
+                .await;
+                self.publish_result(&http, existing, post, image).await?;
                 state = self.state.lock().await;
                 state.file.forget_message(event.match_id);
                 state.file.recaps.record(&detail, &friends, late, &records);
@@ -1582,6 +1623,7 @@ impl Service {
         http: &Http,
         existing: Option<u64>,
         post: Post,
+        image: Option<serenity::all::CreateAttachment>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(id) = existing {
             let edit = EditMessage::new()
@@ -1589,6 +1631,11 @@ impl Service {
                 .components(post.components.clone())
                 .embeds(post.embeds.clone())
                 .allowed_mentions(CreateAllowedMentions::new());
+            let edit = if let Some(file) = image.clone() {
+                edit.new_attachment(file)
+            } else {
+                edit
+            };
             match self
                 .config
                 .channel_id
@@ -1605,6 +1652,11 @@ impl Service {
             .components(post.components)
             .embeds(post.embeds)
             .allowed_mentions(CreateAllowedMentions::new());
+        let message = if let Some(file) = image {
+            message.add_file(file)
+        } else {
+            message
+        };
         self.config.channel_id.send_message(http, message).await?;
         Ok(())
     }
