@@ -223,7 +223,13 @@ pub(super) async fn handle(
         return Err(ApiError("Choose two different players.".into()));
     }
     if command.data.name == "duo" {
-        return Ok(Reply::Embed(Box::new(duo(&a, &b).colour(0x5865F2))));
+        let (embed, svg) = duo(&a, &b);
+        let embed = embed.colour(0x5865F2);
+        let Some(svg) = svg else {
+            return Ok(Reply::Embed(Box::new(embed)));
+        };
+        let report = super::charts::Report { embed, svg };
+        return Ok(Reply::Panel(Box::new(report.response().await)));
     }
     let hero = string_option(&opts, "hero");
     for player in [&mut a, &mut b] {
@@ -400,7 +406,7 @@ pub(super) fn summary(games: &[Game]) -> String {
     )
 }
 
-fn duo(a: &History, b: &History) -> CreateEmbed {
+fn duo(a: &History, b: &History) -> (CreateEmbed, Option<String>) {
     let index = |h: &History| {
         h.games
             .iter()
@@ -443,7 +449,7 @@ fn duo(a: &History, b: &History) -> CreateEmbed {
             true,
         );
     if shared.is_empty() {
-        return embed;
+        return (embed, None);
     }
     let mut combos = BTreeMap::new();
     let (mut streak, mut longest) = (0, 0);
@@ -508,7 +514,21 @@ fn duo(a: &History, b: &History) -> CreateEmbed {
             )
         })
         .collect::<Vec<_>>();
-    embed.field("Recent games", recent.join("\n"), false)
+    let favourite = pairs.iter().max_by_key(|(_, v)| v.len()).map_or_else(
+        || "No repeat pair yet".into(),
+        |((x, y), v)| format!("Most played · {x} + {y} · {} games", v.len()),
+    );
+    let results = shared.iter().map(|(g, _)| g.team == g.winner);
+    let svg = super::charts::form_card(
+        &format!("{} + {}", a.name, b.name),
+        &favourite,
+        &record(results.clone()),
+        results,
+    );
+    (
+        embed.field("Recent games", recent.join("\n"), false),
+        Some(svg),
+    )
 }
 
 #[cfg(test)]
@@ -569,7 +589,7 @@ mod tests {
                 },
             ],
         };
-        let data = serde_json::to_value(duo(&history(1, 0), &history(2, 1))).unwrap();
+        let data = serde_json::to_value(duo(&history(1, 0), &history(2, 1)).0).unwrap();
         assert_eq!(data["fields"][0]["value"], "1W–0L · 100%");
         assert_eq!(data["fields"][1]["value"], "No games");
         assert_eq!(data["fields"][3]["value"], "1W–0L · 100%");
