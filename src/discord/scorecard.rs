@@ -288,6 +288,14 @@ pub(super) async fn strip(
         let x = 25 + (i % 2) as i32 * 460;
         let y = 68 + (i / 2) as i32 * 80;
         write!(svg,r##"<g transform="translate({x} {y})"><rect width="430" height="70" rx="9" fill="#1c2639"/><text x="80" y="29" font-weight="bold">{}</text><text x="80" y="55" font-size="18" fill="#b7cced">{}</text></g>"##,escape(&label,25),escape(&value,32)).unwrap();
+        if label.starts_with("★ PB · ") || label.contains(" wins · ") {
+            let colour = if label.starts_with("★") {
+                "#ffc66d"
+            } else {
+                "#ff8364"
+            };
+            write!(svg,r#"<g transform="translate({x} {y})" fill="{colour}"><path d="M380 12l13 10 12-10-4 24h-17Z"/><rect width="5" height="70" rx="2"/></g>"#).unwrap();
+        }
         images.push(Image {
             url: icon.unwrap_or_default(),
             x: x + 9,
@@ -301,6 +309,69 @@ pub(super) async fn strip(
         bytes,
         "highlights.png",
     ))
+}
+
+pub(super) async fn roster(
+    post: &crate::discord_live::LivePost,
+) -> Option<serenity::all::CreateAttachment> {
+    let mut svg = super::charts::canvas(
+        70 + 80
+            * post
+                .scout
+                .iter()
+                .filter(|p| p.team == 0)
+                .count()
+                .max(post.scout.iter().filter(|p| p.team == 1).count())
+                .min(8),
+    );
+    let mut images = vec![];
+    for (team, name) in TEAM_NAMES.iter().enumerate() {
+        let x = 20 + team as i32 * 460;
+        let colour = if team == 0 { "#ffb46b" } else { "#77c6ff" };
+        write!(
+            svg,
+            r#"<text x="{x}" y="40" fill="{colour}" font-weight="bold">{name}</text>"#
+        )
+        .unwrap();
+        for (index, p) in post
+            .scout
+            .iter()
+            .filter(|p| usize::from(p.team) == team)
+            .take(8)
+            .enumerate()
+        {
+            let y = 60 + 80 * index as i32;
+            let rate = p.hero_games.filter(|(n, _)| *n > 0).map_or_else(
+                || "—".into(),
+                |(n, w)| format!("{:.0}% · {n} games", 100. * f64::from(w) / f64::from(n)),
+            );
+            let tint = if p.friend { "#bba4ff" } else { "#edf3ff" };
+            write!(svg,r##"<g transform="translate({x} {y})"><rect width="440" height="72" rx="8" fill="#1c2639"/><text x="76" y="28" fill="{tint}">{}</text><text x="76" y="55" font-size="17" fill="#b7cced">{}</text><text x="422" y="45" text-anchor="end" font-size="16">{}</text></g>"##,escape(&p.hero,19),escape(&p.rank,18),escape(&rate,20)).unwrap();
+            for (key, offset, size) in [
+                (p.hero.as_str(), 8, 56),
+                (
+                    p.rank.split_whitespace().next().unwrap_or_default(),
+                    243,
+                    38,
+                ),
+            ] {
+                if let Some(url) = post.portraits.2.get(key) {
+                    images.push(Image {
+                        url: url.clone(),
+                        x: x + offset,
+                        y: y + 36 - size / 2,
+                        size: size as u32,
+                        fallback: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    let bytes = render(svg, images).await.ok()?;
+    Some(
+        serenity::all::CreateAttachment::bytes(bytes, "lineups.png")
+            .description("Team lineups, ranks and hero win rates. Details in the scouting report."),
+    )
 }
 
 async fn render(mut svg: String, images: Vec<Image>) -> anyhow::Result<Vec<u8>> {
@@ -384,8 +455,35 @@ async fn render(mut svg: String, images: Vec<Image>) -> anyhow::Result<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Leave one of the two renderer permits for concurrent chart tests.
+    static IMAGE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    #[tokio::test]
+    async fn uneven_roster_renders_with_unknown_ranks_and_no_icons() {
+        let _guard = IMAGE_TEST.lock().await;
+        let post = crate::discord_live::LivePost {
+            portraits: Default::default(),
+            embeds: vec![],
+            friends: vec![],
+            scout: [0, 1, 1]
+                .into_iter()
+                .map(|team| crate::live::Scout {
+                    team,
+                    hero: "A & B".into(),
+                    rank: "Unknown rank".into(),
+                    friend: false,
+                    hero_games: Some((0, 0)),
+                    recent: None,
+                    stack: None,
+                })
+                .collect(),
+        };
+        let image = roster(&post).await.unwrap();
+        let card = Pixmap::decode_png(&image.data).unwrap();
+        assert_eq!((card.width(), card.height()), (940, 230));
+    }
     #[tokio::test]
     async fn scorecard_renders_without_a_cdn_and_escapes_friend_names() {
+        let _guard = IMAGE_TEST.lock().await;
         let mut detail = super::super::tests::sample_match();
         let first = &mut detail.players[0];
         first.build = serde_json::from_value(serde_json::json!([

@@ -251,6 +251,7 @@ struct Service {
     refresh_feed: Notify,
     message_update: Mutex<()>,
     comparisons: Mutex<BTreeMap<u64, charts::Comparison>>,
+    profiles: Mutex<BTreeMap<u64, performance::Profile>>,
 }
 
 struct Handler {
@@ -312,6 +313,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         refresh_feed: Notify::new(),
         message_update: Mutex::new(()),
         comparisons: Mutex::default(),
+        profiles: Mutex::default(),
     });
 
     let mut client = DiscordClient::builder(&config.token, GatewayIntents::empty())
@@ -949,6 +951,14 @@ impl EventHandler for Handler {
             return;
         }
         if let Interaction::Component(component) = interaction {
+            if component.data.custom_id.starts_with("profile:") {
+                if let Err(error) =
+                    performance::select_profile(&self.service, &context.http, &component).await
+                {
+                    warn!(%error,"Discord profile failed");
+                }
+                return;
+            }
             if component.data.custom_id.starts_with("compare:") {
                 if let Err(error) = charts::select(&self.service, &context.http, &component).await {
                     warn!(%error,"Comparison chart unavailable");
@@ -1093,11 +1103,17 @@ impl Service {
                     self.api.encounters(&active, &linked, &[]),
                 )
                 .await;
+            let roster = scorecard::roster(&post).await;
             self.api.publish_scout(active.match_id, post.scout);
             let message = CreateMessage::new()
                 .content(live_heading(&active, ""))
                 .embeds(post.embeds)
                 .allowed_mentions(CreateAllowedMentions::new());
+            let message = if let Some(image) = roster {
+                message.add_file(image)
+            } else {
+                message
+            };
             let result = async {
                 let _update = self.message_update.lock().await;
                 if self.state.lock().await.file.processed(active.match_id) {
@@ -1349,6 +1365,7 @@ impl Service {
                 self.api.encounters(&active, &linked, &report.account_ids),
             )
             .await;
+        let roster = scorecard::roster(&post).await;
         self.api.publish_scout(report.match_id, post.scout);
         let _update = self.message_update.lock().await;
         if !self
@@ -1367,6 +1384,11 @@ impl Service {
             .content(live_heading(&active, &players_text(&report, &linked)))
             .embeds(post.embeds)
             .allowed_mentions(CreateAllowedMentions::new());
+        let edit = if let Some(image) = roster {
+            edit.new_attachment(image)
+        } else {
+            edit
+        };
         self.config
             .channel_id
             .edit_message(&http, message_id, edit)
@@ -1587,9 +1609,17 @@ impl Service {
                     .iter()
                     .filter_map(|p| {
                         let name = friend_name(p, &friends)?;
+                        let mut title = format!("{name} · {}", p.hero.name);
+                        if let Some(award) = records.get(&p.slot) {
+                            if !award.personal.is_empty() {
+                                title = format!("★ PB · {name}")
+                            } else if award.streak >= 3 {
+                                title = format!("{} wins · {name}", award.streak)
+                            }
+                        }
                         Some((
                             p.hero.icon.clone(),
-                            format!("{name} · {}", p.hero.name),
+                            title,
                             format!(
                                 "{} / {} / {} · {:+.1} impact",
                                 p.kills, p.deaths, p.assists, p.impact.score
@@ -1628,6 +1658,7 @@ impl Service {
         if let Some(id) = existing {
             let edit = EditMessage::new()
                 .content(post.content.clone())
+                .attachments(serenity::all::EditAttachments::new())
                 .components(post.components.clone())
                 .embeds(post.embeds.clone())
                 .allowed_mentions(CreateAllowedMentions::new());

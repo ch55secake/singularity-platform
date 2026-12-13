@@ -233,7 +233,17 @@ async fn personal(
             false,
         );
     }
-    Ok(response.embed(embed))
+    if recent.is_empty() {
+        return Ok(response.embed(embed));
+    }
+    let svg = super::charts::versus(
+        "This match",
+        &format!("Previous {}", recent.len()),
+        &game.hero,
+        std::slice::from_ref(game),
+        recent,
+    );
+    Ok(super::charts::Report { embed, svg }.response().await)
 }
 
 async fn rematches(

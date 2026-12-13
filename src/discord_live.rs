@@ -176,6 +176,7 @@ struct HeroStat {
 /// The live post's embeds, plus (hero, name) for each friend in the match so
 /// the after-match summary can name them.
 pub(crate) struct LivePost {
+    pub(crate) portraits: Arc<Names>,
     pub(crate) scout: Vec<crate::live::Scout>,
     pub(crate) embeds: Vec<CreateEmbed>,
     pub(crate) friends: Vec<(String, String)>,
@@ -210,6 +211,8 @@ struct SteamProfile {
 
 #[derive(Debug, Deserialize)]
 struct NamedAsset {
+    #[serde(default)]
+    images: Option<AssetImages>,
     #[serde(default, alias = "tier")]
     id: Option<u32>,
     #[serde(default)]
@@ -225,7 +228,16 @@ pub(crate) struct Summary {
     hero_win_rate: Option<f64>,
 }
 
-type Names = (HashMap<u32, String>, HashMap<u32, String>);
+#[derive(Debug, Deserialize)]
+struct AssetImages {
+    icon_image_small: Option<String>,
+    large: Option<String>,
+}
+pub(crate) type Names = (
+    HashMap<u32, String>,
+    HashMap<u32, String>,
+    HashMap<String, String>,
+);
 
 /// Client for the community API calls behind a live match post.
 pub(crate) struct LiveScout {
@@ -440,7 +452,21 @@ impl LiveScout {
                 .map(|(_, names)| Arc::clone(names))
                 .unwrap_or_default();
         };
-        let names = Arc::new((index_names(heroes), index_names(ranks)));
+        let icons = heroes
+            .iter()
+            .chain(&ranks)
+            .filter_map(|a| {
+                let images = a.images.as_ref()?;
+                Some((
+                    a.name.clone()?,
+                    images
+                        .icon_image_small
+                        .clone()
+                        .or_else(|| images.large.clone())?,
+                ))
+            })
+            .collect();
+        let names = Arc::new((index_names(heroes), index_names(ranks), icons));
         *cached = Some((Instant::now(), Arc::clone(&names)));
         names
     }
@@ -587,6 +613,7 @@ impl LiveScout {
             .map(|card| (card.hero.clone(), card.name.clone()))
             .collect();
         LivePost {
+            portraits: names,
             scout: cards
                 .iter()
                 .enumerate()
