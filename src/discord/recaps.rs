@@ -281,6 +281,19 @@ impl Summary {
             })
     }
 
+    fn session_card(&self) -> String {
+        let mut players = self.players.iter().collect::<Vec<_>>();
+        players.sort_by(|a, b| b.1.impact.total_cmp(&a.1.impact).then(b.0.cmp(a.0)));
+        let mut svg = super::charts::canvas(120 + players.len().min(10) * 55);
+        write!(svg,r##"<text x="32" y="49" font-size="33">Session · {}W / {}L</text><text x="908" y="49" text-anchor="end" fill="#56cf9c">{}% wins</text><rect x="32" y="70" width="876" height="10" fill="#f38083"/><rect x="32" y="70" width="{}" height="10" fill="#56cf9c"/>"##,self.wins,self.losses,self.rate(),self.rate()*876/100).unwrap();
+        for (i, (name, p)) in players.into_iter().take(10).enumerate() {
+            let colour = if i == 0 { "#ffc66d" } else { "#edf3ff" };
+            write!(svg,r#"<g transform="translate(32 {})" fill="{colour}"><text>{}{}</text><text x="330">{} kills</text><text x="500">{} records</text><text x="875" text-anchor="end">{:+.1} impact</text></g>"#,126+i*55,if i==0 {"MVP · "}else{""},super::scorecard::escape(name,15),p.kills,p.records,p.impact).unwrap();
+        }
+        svg.push_str("</svg>");
+        svg
+    }
+
     fn message(&self, previous: Option<i32>) -> CreateMessage {
         let games = self.wins + self.losses;
         let rate = self.rate();
@@ -428,6 +441,7 @@ impl Service {
         };
         let expired = now.saturating_sub(summary.end) >= TRACKED_WINDOW_SECONDS;
         let message = summary.message(recaps.previous_rate);
+        let svg = summary.session_card();
         let since = summary.start;
         drop(state);
         // Only the notification poller writes recaps. Don't hold the bot
@@ -443,6 +457,11 @@ impl Service {
         }
         drop(state);
         if !expired {
+            let message = if let Some(image) = super::scorecard::chart(svg).await {
+                message.add_file(image)
+            } else {
+                message
+            };
             self.config.channel_id.send_message(http, message).await?;
         }
         let mut state = self.state.lock().await;

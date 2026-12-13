@@ -98,8 +98,13 @@ fn comparison(title: &str, a: &History, b: &History, window: usize) -> Report {
         .colour(0x5865F2)
         .field(&a.name, summary(left), true)
         .field(&b.name, summary(right), true);
+    let svg = versus(&a.name, &b.name, &period, left, right);
+    Report { embed, svg }
+}
+
+pub(super) fn versus(a: &str, b: &str, period: &str, left: &[Game], right: &[Game]) -> String {
     let mut svg = canvas(414);
-    write!(svg,r#"<g font-weight="bold" font-size="25"><text x="30" y="49" fill="{GOLD}">{}</text><text x="910" y="49" text-anchor="end" fill="{BLUE}">{}</text></g><text x="470" y="48" text-anchor="middle">{period}</text>"#,escape(&a.name,18),escape(&b.name,18)).unwrap();
+    write!(svg,r#"<g font-weight="bold" font-size="25"><text x="30" y="49" fill="{GOLD}">{}</text><text x="910" y="49" text-anchor="end" fill="{BLUE}">{}</text></g><text x="470" y="48" text-anchor="middle">{}</text>"#,escape(a,18),escape(b,18),escape(period,18)).unwrap();
     let (x, y) = (metrics(left), metrics(right));
     for (i, label) in [
         "Win rate %",
@@ -143,7 +148,7 @@ fn comparison(title: &str, a: &History, b: &History, window: usize) -> Report {
         }
     }
     svg.push_str("</svg>");
-    Report { embed, svg }
+    svg
 }
 
 async fn panel(report: Report, id: u64, window: usize) -> EditInteractionResponse {

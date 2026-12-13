@@ -4,6 +4,10 @@ use super::{
 };
 use crate::read_api::players::{Game, History};
 use serenity::all::CreateAutocompleteResponse;
+use serenity::all::{
+    ComponentInteraction, ComponentInteractionDataKind, CreateActionRow, CreateSelectMenu,
+    CreateSelectMenuKind, CreateSelectMenuOption, EditInteractionResponse, Http,
+};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(serde::Deserialize)]
@@ -171,6 +175,104 @@ pub(super) async fn history(service: &Service, input: &str) -> Result<History, A
     Ok(data)
 }
 
+pub(super) struct Profile {
+    created: u64,
+    owner: u64,
+    pages: [CreateEmbed; 3],
+}
+
+fn profile_page(id: u64, page: usize, embed: CreateEmbed) -> EditInteractionResponse {
+    let options = ["Hero mastery", "Recent form", "Personal records"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| {
+            CreateSelectMenuOption::new(label, i.to_string()).default_selection(i == page)
+        })
+        .collect();
+    EditInteractionResponse::new()
+        .embed(embed.colour(0x5865F2))
+        .components(vec![CreateActionRow::SelectMenu(CreateSelectMenu::new(
+            format!("profile:{id}"),
+            CreateSelectMenuKind::String { options },
+        ))])
+}
+
+pub(super) async fn select_profile(
+    service: &Service,
+    http: &Http,
+    click: &ComponentInteraction,
+) -> Result<(), Box<serenity::Error>> {
+    let Some(id) = click
+        .data
+        .custom_id
+        .strip_prefix("profile:")
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return Ok(());
+    };
+    let ComponentInteractionDataKind::StringSelect { values } = &click.data.kind else {
+        return Ok(());
+    };
+    let Some(page) = values.first().and_then(|s| s.parse::<usize>().ok()) else {
+        return Ok(());
+    };
+    let embed = service
+        .profiles
+        .lock()
+        .await
+        .get(&id)
+        .filter(|p| {
+            p.owner == click.user.id.get() && super::now_seconds().saturating_sub(p.created) < 900
+        })
+        .and_then(|p| p.pages.get(page))
+        .cloned();
+    if let Some(embed) = embed {
+        click.defer(http).await?;
+        click
+            .edit_response(http, profile_page(id, page, embed))
+            .await?;
+    } else {
+        click.defer_ephemeral(http).await?;
+        click
+            .edit_response(
+                http,
+                EditInteractionResponse::new().content("Profile unavailable. Run `/hero` again."),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn records(title: &str, games: &[Game]) -> CreateEmbed {
+    let mut embed = CreateEmbed::new().title(format!("{title} · Personal records"));
+    for (label, score) in [
+        (
+            "Kills",
+            (|g: &Game| Some(g.kills)) as fn(&Game) -> Option<u32>,
+        ),
+        ("Assists", |g| Some(g.assists)),
+        ("Hero damage", |g| g.damage),
+        ("Souls", |g| Some(g.souls)),
+    ] {
+        if let Some((value, g)) = games
+            .iter()
+            .filter_map(|g| Some((score(g)?, g)))
+            .max_by_key(|(v, _)| *v)
+        {
+            embed = embed.field(
+                label,
+                format!(
+                    "**{value}** · {} · `{}`",
+                    safe_embed_text(&g.hero, 32),
+                    g.id
+                ),
+                false,
+            );
+        }
+    }
+    embed
+}
+
 pub(super) async fn handle(
     service: &Service,
     command: &CommandInteraction,
@@ -205,16 +307,36 @@ pub(super) async fn handle(
         } else {
             data.name
         };
-        let embed = if command.data.name == "form" {
+        if data.games.is_empty() {
+            return Ok(Reply::Text("No games recorded yet.".into()));
+        }
+        let page = usize::from(command.data.name == "form");
+        let pages = [
+            mastery(&data.games).title(format!("{title} · Hero mastery")),
             form(
                 &data.games,
                 integer_option(&opts, "last").unwrap_or(10) as usize,
             )
-            .title(format!("{title} · Recent form"))
-        } else {
-            mastery(&data.games).title(format!("{title} · Hero mastery"))
-        };
-        return Ok(Reply::Embed(Box::new(embed.colour(0x5865F2))));
+            .title(format!("{title} · Recent form")),
+            records(&title, &data.games),
+        ];
+        let id = command.id.get();
+        let response = profile_page(id, page, pages[page].clone());
+        let mut profiles = service.profiles.lock().await;
+        let created = super::now_seconds();
+        profiles.retain(|_, p| created.saturating_sub(p.created) < 900);
+        if profiles.len() >= 64 {
+            profiles.pop_first();
+        }
+        profiles.insert(
+            id,
+            Profile {
+                created,
+                owner: command.user.id.get(),
+                pages,
+            },
+        );
+        return Ok(Reply::Panel(Box::new(response)));
     }
     let first = string_option(&opts, "first").unwrap_or_default();
     let second = string_option(&opts, "second").unwrap_or_default();
