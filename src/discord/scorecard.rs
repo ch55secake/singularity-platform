@@ -265,8 +265,46 @@ pub(super) async fn generate(
     detail: ApiMatchDetail,
     friends: Vec<(String, String)>,
 ) -> anyhow::Result<Vec<u8>> {
+    let (svg, images) = layout(&detail, &friends);
+    render(svg, images).await
+}
+
+pub(super) async fn strip(
+    title: &str,
+    rows: Vec<(Option<String>, String, String)>,
+) -> Option<serenity::all::CreateAttachment> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut svg = super::charts::canvas(80 + rows.len().div_ceil(2) * 80);
+    write!(
+        svg,
+        r#"<text x="30" y="45" font-size="27" font-weight="bold">{}</text>"#,
+        escape(title, 50)
+    )
+    .unwrap();
+    let mut images = vec![];
+    for (i, (icon, label, value)) in rows.into_iter().enumerate() {
+        let x = 25 + (i % 2) as i32 * 460;
+        let y = 68 + (i / 2) as i32 * 80;
+        write!(svg,r##"<g transform="translate({x} {y})"><rect width="430" height="70" rx="9" fill="#1c2639"/><text x="80" y="29" font-weight="bold">{}</text><text x="80" y="55" font-size="18" fill="#b7cced">{}</text></g>"##,escape(&label,25),escape(&value,32)).unwrap();
+        images.push(Image {
+            url: icon.unwrap_or_default(),
+            x: x + 9,
+            y: y + 8,
+            size: 54,
+            fallback: format!("{}", i + 1),
+        });
+    }
+    let bytes = render(svg, images).await.ok()?;
+    Some(serenity::all::CreateAttachment::bytes(
+        bytes,
+        "highlights.png",
+    ))
+}
+
+async fn render(mut svg: String, images: Vec<Image>) -> anyhow::Result<Vec<u8>> {
     let permit = RENDERS.try_acquire()?;
-    let (mut svg, images) = layout(&detail, &friends);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))

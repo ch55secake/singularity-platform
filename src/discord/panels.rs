@@ -337,7 +337,7 @@ async fn render(
                     .content(format!("**Scoreboard · {}**", detail.match_id))
                     .embeds(super::scoreboard(&detail, friends)));
             }
-            "builds" | "player" => return Ok(builds(&detail, slot)),
+            "builds" | "player" => return Ok(builds(&detail, slot).await),
             "teams" => ("Team stats", teams(players)),
             "awards" => ("Match awards", awards(players)),
             "aim" => return Ok(player_report(&detail, None).await),
@@ -396,13 +396,14 @@ pub(super) fn player_menu(
     )
 }
 
-fn builds(detail: &ApiMatchDetail, slot: Option<u32>) -> EditInteractionResponse {
+async fn builds(detail: &ApiMatchDetail, slot: Option<u32>) -> EditInteractionResponse {
     let selected = detail
         .players
         .iter()
         .find(|p| Some(p.slot) == slot)
         .unwrap_or(&detail.players[0]);
     let menu = player_menu(detail, selected, "player");
+    let mut rows = vec![];
     let mut body = String::new();
     for item in selected.build.iter().filter(|item| item.kind == "item") {
         let sale = item
@@ -418,6 +419,13 @@ fn builds(detail: &ApiMatchDetail, slot: Option<u32>) -> EditInteractionResponse
             body.push_str("… More purchases omitted.");
             break;
         }
+        if rows.len() < 24 {
+            rows.push((
+                item.icon.clone(),
+                item.name.clone(),
+                format!("{}{sale}", format_duration(item.t)),
+            ));
+        }
         body.push_str(&line);
     }
     if body.is_empty() {
@@ -426,10 +434,16 @@ fn builds(detail: &ApiMatchDetail, slot: Option<u32>) -> EditInteractionResponse
     let embed = CreateEmbed::new()
         .title(format!("{} · Builds · {}", name(selected), detail.match_id))
         .description(body);
-    EditInteractionResponse::new()
+    let response = EditInteractionResponse::new()
+        .clear_attachments()
         .content("")
         .embed(embed)
-        .components(vec![CreateActionRow::SelectMenu(menu)])
+        .components(vec![CreateActionRow::SelectMenu(menu)]);
+    match super::scorecard::strip(&format!("{} · Purchase order", selected.hero.name), rows).await
+    {
+        Some(image) => response.new_attachment(image),
+        None => response,
+    }
 }
 
 fn teams(players: &[ApiDetailPlayer]) -> String {

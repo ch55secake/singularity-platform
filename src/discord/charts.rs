@@ -13,6 +13,26 @@ const WINDOWS: [usize; 4] = [5, 10, 20, 0];
 const GOLD: &str = "#ffb46b";
 const BLUE: &str = "#77c6ff";
 
+pub(super) fn form_card(
+    title: &str,
+    subtitle: &str,
+    record: &str,
+    games: impl Iterator<Item = bool>,
+) -> String {
+    let mut svg = canvas(230);
+    write!(svg,r##"<text x="34" y="56" font-size="30" font-weight="bold">{}</text><text x="34" y="102" fill="#c9adff">{}</text><text x="900" y="59" text-anchor="end" font-size="27">{}</text><text x="34" y="177">Latest first</text>"##,escape(title,24),escape(subtitle,60),escape(record,28)).unwrap();
+    for (i, won) in games.take(10).enumerate() {
+        let (colour, result) = if won {
+            ("#56cf9c", "W")
+        } else {
+            ("#f38083", "L")
+        };
+        write!(svg,r#"<g transform="translate({} 140)"><rect width="58" height="55" rx="8" fill="{colour}"/><text x="29" y="36" text-anchor="middle" fill="black">{result}</text></g>"#,190+i*72).unwrap();
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
 pub(super) fn canvas(height: usize) -> String {
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="940" height="{height}" font-family="DejaVu Sans,Arial,sans-serif" fill="#edf3ff" font-size="21"><rect width="940" height="{height}" fill="#101622"/>"##

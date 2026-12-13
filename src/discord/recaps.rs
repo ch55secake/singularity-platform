@@ -137,7 +137,35 @@ impl Recaps {
             })
             .description(description)
             .colour(0x5865F2);
-        let mut svg = super::charts::canvas(210 + players.len().min(10) * 54);
+        let bottom = 210 + players.len().min(10) * 54;
+        let mut svg = super::charts::canvas(bottom + 110);
+        for (i, (title, score)) in [
+            (
+                "Total impact",
+                (|p: &Player| p.impact) as fn(&Player) -> f64,
+            ),
+            ("Kills", |p| p.kills as f64),
+            ("New records", |p| p.records as f64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some(best) = players.iter().map(|(_, p)| score(p)).max_by(f64::total_cmp) else {
+                continue;
+            };
+            if i != 0 && best == 0. {
+                continue;
+            }
+            let winners = players
+                .iter()
+                .filter(|(_, p)| score(p) == best)
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let colour = ["#ffc66d", "#9ddcff", "#c9adff"][i];
+            write!(svg,r##"<g transform="translate({} {bottom})"><rect width="286" height="84" rx="12" fill="#202c41"/><path fill="{colour}" d="M14 18l12 10 12-10-4 24H18Z"/><text x="50" y="34" fill="{colour}">{title}</text><text x="16" y="67">{}</text></g>"##,24+i*304,super::scorecard::escape(&winners,20)).unwrap();
+            embed = embed.field(title, safe_embed_text(&winners, 100), true);
+        }
         let won = summary.rate() * 8;
         let scale = players
             .iter()
